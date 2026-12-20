@@ -1,14 +1,17 @@
-# Public base URL for the wiki.
+# Public base URL for the portal.
 # The runner appends /{name}/ when building each repository's site.
 site_url: "https://docs.ardikabs.com"
 
-# Directory where the runner writes generated sites.
+# Directory where the runner writes generated sites, catalog.json, and portal.json.
 # Each repository is built into: {site_dir}/{name}
 site_dir: "/srv/docs"
 
 # Parent directory containing the repository checkouts.
 # Each repository should be available at: {repo_dir}/{name}
 repo_dir: "/repos"
+
+# Time between checks for updated Git revisions, in seconds (defaults to 60).
+poll_interval_seconds: 60
 
 # Timeout for one repository sync/build, in seconds. The worker process and
 # child processes are terminated before another attempt can run.
@@ -19,6 +22,85 @@ max_concurrent_builds: 4
 
 # Shared directory for inter-process locks (defaults to {repo_dir}/.autowiki-locks).
 # lock_dir: "/run/autowiki-locks"
+
+# Optional portal branding and landing page customization.
+# All fields are optional and fall back to autowiki defaults.
+portal:
+  # Full portal title shown in the browser tab, header, 404 page, and nav pill.
+  name: "Developer Portal"
+
+  # Optional split brand label: prefix renders in theme_color, suffix in ink.
+  prefix: "Developer"
+  suffix: "Portal"
+
+  # Optional logo URL or path:
+  # - Full http/https URL (e.g. https://domain.com/icon.svg or https://domain.com/favicon.ico)
+  # - Relative path (relative to site_dir, e.g. /assets/logo.svg or assets/logo.svg)
+  # - Absolute local filesystem path outside site_dir (e.g. /etc/logos/portal.svg),
+  #   which is copied into {site_dir}/assets/ on startup.
+  # Scaled proportionally with object-fit: contain; falls back to logo_mark on error.
+  # logo_url: "/assets/logo.svg"
+  logo_mark: "D"
+
+  # Optional directory of local image assets copied to {site_dir}/assets/ on startup.
+  # Lets you serve portal and service logos without external CDNs.
+  # assets_dir: "/etc/portal-assets"
+
+  # Hex accent, canvas, text, and card colors (#RGB or #RRGGBB).
+  theme_color: "#315fce"
+  background_color: "#f5f3ed"
+  dark_background_color: "#161816"
+  ink_color: "#22251f"
+  card_color: "#fffefa"
+
+  # Default color theme before a visitor uses the light/dark toggle:
+  # "light" (default), "dark", or "system".
+  default_theme: "system"
+
+  # Hero heading, optional accent-colored phrase inside the heading, and description.
+  tagline: "Your developer hub, built to stay current."
+  tagline_accent: "built to stay current."
+  description: "Supporting tools and the guides behind them, kept up to date from the repositories you already work in."
+
+  # Optional right-hand header note.
+  top_note: "PLATFORM ENGINEERING"
+
+  # Optional section labels.
+  services_title: "Services"
+  docs_title: "Documentation"
+
+  # Optional footer text (left side) and label (right side; defaults to uppercase name).
+  footer_text: "Source of truth: your Git repositories."
+  footer_meta: "DEVELOPER PORTAL"
+
+  # Open external (cross-origin) service links in a new tab.
+  open_services_in_new_tab: true
+
+# Optional showcase list for services and apps accessible from this portal.
+# Each item links directly to its target URL (full http/https URL, or a path
+# starting with / which resolves against site_url as {site_url}{url}).
+# Authentication remains the responsibility of each target service.
+services:
+  - name: "grafana"
+    label: "Grafana"
+    category: "Observability"
+    logo: "https://raw.githubusercontent.com/grafana/grafana/245bff35ca89776c537c1ed55b659210c4298789/public/img/grafana_icon.svg"
+    url: "https://grafana.com"
+    # Accepts:
+    # - Full URL (e.g. https://grafana.example.com/public/img/grafana_icon.svg or favicon.ico)
+    # - Relative path (relative to site_dir, e.g. /assets/grafana.svg or assets/grafana.svg)
+    # - Absolute local filesystem path outside site_dir (e.g. /etc/logos/grafana.svg),
+    #   which is copied into {site_dir}/assets/ on startup.
+    # Scaled proportionally inside the tile; falls back to initials if omitted or broken.
+    # logo: "https://grafana.example.com/public/img/grafana_icon.svg"
+    description: "Metrics dashboards, logs, and alerting rules."
+
+  - name: "argocd"
+    label: "Argo CD"
+    category: "Deployment"
+    url: "https://argo-cd.readthedocs.io"
+    logo: "https://argo-cd.readthedocs.io/en/stable/assets/logo.png"
+    description: "GitOps deployment status and cluster sync history."
 
 # Repositories to publish.
 repositories:
@@ -35,7 +117,7 @@ repositories:
     revision: "main"
 
     # Path, relative to the repository root, to the MkDocs project directory
-    # or config file — or to a pre-built static site root (Hugo etc.).
+    # or config file, or to a pre-built static site root (plain HTML, Hugo, etc.).
     # If no mkdocs.yml/mkdocs.yaml is found, the directory is published as-is.
     # For example: /repos/hibernator/website/mkdocs.yml or /repos/hibernator/docs/website
     docs: "website"

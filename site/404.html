@@ -3,21 +3,34 @@
   <head>
     <meta charset="utf-8">
     <meta name="viewport" content="width=device-width, initial-scale=1">
-    <meta name="theme-color" content="#f5f3ed">
-    <meta name="description" content="The requested autowiki page could not be found.">
-    <title>404 | autowiki</title>
-    <link rel="icon" type="image/svg+xml" href="/favicon.svg">
+    <meta name="theme-color" content="#f5f3ed" id="meta-theme-color">
+    <meta name="description" content="The requested page could not be found.">
+    <title id="page-title">404 | autowiki</title>
+    <link rel="icon" type="image/svg+xml" href="/favicon.svg" id="page-favicon">
     <link rel="preconnect" href="https://fonts.googleapis.com">
     <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin>
-    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@400;500;600;700;800&display=swap" rel="stylesheet">
+    <link href="https://fonts.googleapis.com/css2?family=DM+Mono:wght@400;500&family=DM+Sans:wght@400;500;600;700&family=Manrope:wght@500;600;700;800&display=swap" rel="stylesheet">
     <style>
       :root {
         color-scheme: light;
-        --paper: #f5f3ed;
-        --ink: #22251f;
-        --muted: #6a6d65;
+        --paper-light: #f5f3ed;
+        --paper-dark: #161816;
+        --ink-light: #22251f;
+        --paper: var(--paper-light);
+        --ink: var(--ink-light);
+        --muted: #5d6058;
         --line: #ddded5;
         --accent: #315fce;
+        --accent-display: var(--accent);
+        --accent-hover: color-mix(in srgb, var(--accent) 84%, #000000);
+      }
+      :root[data-theme="dark"] {
+        color-scheme: dark;
+        --paper: var(--paper-dark);
+        --ink: #f0eee7;
+        --muted: #a6a9a0;
+        --line: #2d312c;
+        --accent-display: color-mix(in srgb, var(--accent) 65%, #ffffff);
       }
       * { box-sizing: border-box; }
       body {
@@ -27,7 +40,7 @@
         margin: 0;
         color: var(--ink);
         background: var(--paper);
-        font-family: "DM Sans", sans-serif;
+        font-family: "DM Sans", -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
         -webkit-font-smoothing: antialiased;
       }
       a { color: inherit; }
@@ -36,41 +49,47 @@
         display: flex;
         align-items: center;
         justify-content: space-between;
-        padding: 28px 0;
+        gap: 16px;
+        padding: 24px 0;
         border-bottom: 1px solid var(--line);
       }
       .brand {
-        display: flex;
+        display: inline-flex;
         min-height: 44px;
         align-items: center;
         gap: 11px;
         text-decoration: none;
+        border-radius: 7px;
       }
       .brand-mark {
         display: grid;
         width: 34px;
         height: 34px;
         place-items: center;
-        color: #fff;
+        overflow: hidden;
+        color: #ffffff;
         background: var(--accent);
         border-radius: 9px;
         font-family: "Manrope", sans-serif;
-        font-size: 20px;
+        font-size: 18px;
         font-weight: 800;
+        line-height: 1;
+        flex-shrink: 0;
       }
+      .brand-mark.has-image { background: transparent; }
+      .brand-mark img { width: 100%; height: 100%; object-fit: contain; display: block; }
       .brand:focus-visible {
-        outline: 3px solid var(--accent);
+        outline: 2px solid var(--accent);
         outline-offset: 4px;
-        border-radius: 4px;
       }
       .brand-name {
         font-family: "Manrope", sans-serif;
         font-size: 19px;
         font-weight: 800;
-        letter-spacing: -0.7px;
+        letter-spacing: -0.04em;
       }
-      .brand-auto { color: var(--accent); }
-      .brand-wiki { color: var(--ink); }
+      .brand-prefix { color: var(--accent-display); }
+      .brand-suffix { color: var(--ink); }
       .top-note {
         color: var(--muted);
         font-family: "DM Mono", monospace;
@@ -86,25 +105,25 @@
       .message { width: min(100%, 650px); }
       .eyebrow {
         margin: 0 0 18px;
-        color: var(--accent);
+        color: var(--accent-display);
         font-family: "DM Mono", monospace;
         font-size: 12px;
-        letter-spacing: 0.1em;
+        letter-spacing: 0.08em;
       }
       h1 {
         margin: 0 0 16px;
         font-family: "Manrope", sans-serif;
-        font-size: clamp(42px, 7vw, 68px);
-        font-weight: 600;
-        letter-spacing: -0.065em;
-        line-height: 1.04;
+        font-size: clamp(38px, 6.5vw, 64px);
+        font-weight: 700;
+        letter-spacing: -0.045em;
+        line-height: 1.05;
       }
       .copy {
         max-width: 520px;
         margin: 0 0 28px;
         color: var(--muted);
         font-size: 16px;
-        line-height: 1.7;
+        line-height: 1.65;
       }
       .home-link {
         display: inline-flex;
@@ -112,17 +131,17 @@
         align-items: center;
         justify-content: center;
         padding: 0 18px;
-        color: #fff;
+        color: #ffffff;
         background: var(--accent);
         border-radius: 7px;
         font-size: 14px;
         font-weight: 700;
         text-decoration: none;
-        transition: background-color 160ms ease;
+        transition: background-color 150ms ease;
       }
-      .home-link:hover { background: #274eae; }
+      .home-link:hover { background: var(--accent-hover); }
       .home-link:focus-visible {
-        outline: 3px solid var(--accent);
+        outline: 2px solid var(--accent);
         outline-offset: 4px;
       }
       .footer {
@@ -132,31 +151,126 @@
         font-size: 12px;
       }
       @media (max-width: 540px) {
-        .shell { width: min(100% - 34px, 1120px); }
+        .shell { width: min(100% - 32px, 1120px); }
         .top-note { display: none; }
-        .topbar { padding: 22px 0; }
+        .topbar { padding: 20px 0; }
         main { padding: 48px 0; }
       }
     </style>
   </head>
   <body>
     <header class="shell topbar">
-      <a class="brand" href="/" aria-label="autowiki home">
-        <span class="brand-mark" aria-hidden="true">a</span>
-        <span class="brand-name"><span class="brand-auto">auto</span><span class="brand-wiki">wiki</span></span>
+      <a class="brand" href="/" id="brand-link" aria-label="autowiki home">
+        <span class="brand-mark" id="brand-mark" aria-hidden="true">a</span>
+        <span class="brand-name" id="brand-name"><span class="brand-prefix">auto</span><span class="brand-suffix">wiki</span></span>
       </a>
-      <span class="top-note">ENGINEERING KNOWLEDGE PORTAL</span>
+      <span class="top-note" id="top-note" hidden></span>
     </header>
 
     <main class="shell">
       <section class="message" aria-labelledby="not-found-title">
         <p class="eyebrow">404 / PAGE NOT FOUND</p>
-        <h1 id="not-found-title">This page isn’t here.</h1>
+        <h1 id="not-found-title">This page is not here.</h1>
         <p class="copy">The address may be out of date, or the page may have moved.</p>
-        <a class="home-link" href="/">Back to autowiki</a>
+        <a class="home-link" href="/" id="home-link">Back to autowiki</a>
       </section>
     </main>
 
-    <footer class="shell footer">Source of truth: your Git repositories.</footer>
+    <footer class="shell footer" id="footer-text">Source of truth: your Git repositories.</footer>
+
+    <script>
+      const THEME_STORAGE_KEY = "autowiki-theme";
+      const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+      function applyTheme(defaultTheme, lightBg, darkBg) {
+        let mode = null;
+        try {
+          const saved = window.localStorage.getItem(THEME_STORAGE_KEY);
+          if (saved === "light" || saved === "dark") mode = saved;
+        } catch (_) {}
+        if (!mode) {
+          if (defaultTheme === "dark") mode = "dark";
+          else if (defaultTheme === "system" && window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches) mode = "dark";
+          else mode = "light";
+        }
+        document.documentElement.setAttribute("data-theme", mode);
+        const meta = document.getElementById("meta-theme-color");
+        if (meta) meta.setAttribute("content", mode === "dark" ? (darkBg || "#161816") : (lightBg || "#f5f3ed"));
+      }
+      applyTheme("light", "#f5f3ed", "#161816");
+      function escapeHtml(value) {
+        return String(value ?? "").replace(/[&<>"']/g, (c) => ({
+          "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+        })[c]);
+      }
+      function safeUrl(value) {
+        if (typeof value !== "string") return "";
+        const t = value.trim();
+        if (!t) return "";
+        if (t.startsWith("/") && !t.startsWith("//")) return t;
+        try {
+          const p = new URL(t, window.location.href);
+          return p.protocol === "http:" || p.protocol === "https:" ? t : "";
+        } catch (_) {
+          return "";
+        }
+      }
+      fetch("/portal.json", { cache: "no-store" })
+        .then((r) => (r.ok ? r.json() : null))
+        .then((data) => {
+          const cfg = data && data.portal;
+          if (!cfg || typeof cfg !== "object") return;
+          const name = cfg.name || "autowiki";
+          if (HEX_COLOR.test(cfg.theme_color || "")) {
+            document.documentElement.style.setProperty("--accent", cfg.theme_color);
+          }
+          const lightBg = HEX_COLOR.test(cfg.background_color || "") ? cfg.background_color : "#f5f3ed";
+          const darkBg = HEX_COLOR.test(cfg.dark_background_color || "") ? cfg.dark_background_color : "#161816";
+          document.documentElement.style.setProperty("--paper-light", lightBg);
+          document.documentElement.style.setProperty("--paper-dark", darkBg);
+          if (HEX_COLOR.test(cfg.ink_color || "")) {
+            document.documentElement.style.setProperty("--ink-light", cfg.ink_color);
+          }
+          applyTheme(cfg.default_theme || "light", lightBg, darkBg);
+          document.title = `404 | ${name}`;
+          document.getElementById("brand-link").setAttribute("aria-label", `${name} home`);
+          document.getElementById("home-link").textContent = `Back to ${name}`;
+
+          const markEl = document.getElementById("brand-mark");
+          const fallbackMark = (cfg.logo_mark || name).slice(0, 2);
+          const logoUrl = safeUrl(cfg.logo_url);
+          if (logoUrl) {
+            markEl.classList.add("has-image");
+            markEl.textContent = "";
+            const img = document.createElement("img");
+            img.src = logoUrl;
+            img.alt = "";
+            img.addEventListener("error", () => {
+              markEl.classList.remove("has-image");
+              markEl.textContent = fallbackMark;
+            }, { once: true });
+            markEl.appendChild(img);
+          } else {
+            markEl.textContent = fallbackMark;
+          }
+
+          const nameEl = document.getElementById("brand-name");
+          if (cfg.prefix && cfg.suffix) {
+            const sp = name.includes(" ") ? " " : "";
+            nameEl.innerHTML = `<span class="brand-prefix">${escapeHtml(cfg.prefix)}</span>${sp}<span class="brand-suffix">${escapeHtml(cfg.suffix)}</span>`;
+          } else {
+            nameEl.innerHTML = `<span class="brand-prefix">${escapeHtml(name)}</span>`;
+          }
+
+          const noteEl = document.getElementById("top-note");
+          if (cfg.top_note) {
+            noteEl.textContent = cfg.top_note;
+            noteEl.hidden = false;
+          }
+          if (cfg.footer_text) {
+            document.getElementById("footer-text").textContent = cfg.footer_text;
+          }
+        })
+        .catch(() => {});
+    </script>
   </body>
 </html>

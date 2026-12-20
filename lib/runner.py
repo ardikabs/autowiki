@@ -60,6 +60,39 @@ _REPOSITORY_NAME = re.compile(
     r"[A-Za-z0-9][A-Za-z0-9._-]*(?:/[A-Za-z0-9][A-Za-z0-9._-]*)*"
 )
 
+_HEX_COLOR = re.compile(r"^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$")
+VALID_DEFAULT_THEMES = frozenset({"light", "dark", "system"})
+ASSET_ALLOWED_SUFFIXES = frozenset({
+    ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico",
+})
+
+DEFAULT_PORTAL_CONFIG: dict[str, object] = {
+    "name": "autowiki",
+    "prefix": "auto",
+    "suffix": "wiki",
+    "logo_url": "",
+    "logo_mark": "a",
+    "theme_color": "#315fce",
+    "background_color": "#f5f3ed",
+    "dark_background_color": "#161816",
+    "ink_color": "#22251f",
+    "card_color": "#fffefa",
+    "default_theme": "light",
+    "tagline": "Your engineering wiki, automatically built from Git.",
+    "tagline_accent": "automatically built from Git.",
+    "description": (
+        "One home for your team's documentation. autowiki keeps it current "
+        "from the repositories you already work in, so the knowledge is ready "
+        "when you need it."
+    ),
+    "top_note": "GIT-SOURCED · ALWAYS REBUILDING",
+    "footer_text": "Source of truth: your Git repositories.",
+    "footer_meta": "",
+    "docs_title": "Documentation library",
+    "services_title": "Services",
+    "open_services_in_new_tab": True,
+}
+
 VALID_BUILD_MODES = frozenset({"auto", "mkdocs", "static"})
 
 STATIC_ALLOWED_SUFFIXES = frozenset({
@@ -824,6 +857,387 @@ def install_landing_page(site_dir: Path) -> None:
         shutil.copyfile(NAV_SCRIPT_TEMPLATE, nav_script)
 
 
+def _clean_text(value: object, fallback: str = "") -> str:
+    if isinstance(value, str):
+        return value.strip()
+    return fallback
+
+
+def _is_safe_url(value: object) -> bool:
+    if not isinstance(value, str):
+        return False
+    candidate = value.strip()
+    if not candidate:
+        return False
+    if candidate.startswith("/") and not candidate.startswith("//"):
+        return True
+    parsed = urlsplit(candidate)
+    return parsed.scheme.lower() in {"http", "https"} and bool(parsed.netloc)
+
+
+def _clean_color(value: object, fallback: str) -> str:
+    if isinstance(value, str):
+        candidate = value.strip()
+        if _HEX_COLOR.fullmatch(candidate):
+            return candidate.lower()
+        if candidate:
+            logger.warning("Ignoring invalid hex color %r; using %s", value, fallback)
+    return fallback
+
+
+def _resolve_logo_url(value: object, site_dir: Path | None, context: str) -> str:
+    """Resolve a logo URL, web path relative to site_dir, or absolute local image path.
+
+    - External http(s) URLs are kept as-is.
+    - Absolute local filesystem paths outside site_dir (pointing to an existing
+      file with an allowed image extension) are copied into {site_dir}/assets/
+      and rewritten to /assets/<hash>-<filename>.
+    - Web paths starting with / (not //) are kept as paths relative to site_dir.
+    """
+    raw = _clean_text(value)
+    if not raw:
+        return ""
+
+    lower = raw.lower()
+    if lower.startswith("http://") or lower.startswith("https://"):
+        parsed = urlsplit(raw)
+        if parsed.netloc:
+            return raw
+        logger.warning("Ignoring invalid logo url for %s: %r", context, raw)
+        return ""
+
+    if raw.startswith("//"):
+        logger.warning("Ignoring unsafe logo url for %s: %r", context, raw)
+        return ""
+
+    if ":" in raw.split("/", 1)[0]:
+        # Reject unknown schemes like javascript:, data:, file:, etc.
+        logger.warning("Ignoring unsafe logo url for %s: %r", context, raw)
+        return ""
+
+    # Absolute local filesystem path check (only when site_dir is provided)
+    if raw.startswith("/") and site_dir is not None:
+        candidate = Path(raw)
+        try:
+            if candidate.is_file():
+                resolved = candidate.resolve()
+                site_resolved = site_dir.resolve()
+                if resolved.is_relative_to(site_resolved):
+                    rel = resolved.relative_to(site_resolved).as_posix()
+                    return f"/{rel}"
+                if resolved.suffix.lower() not in ASSET_ALLOWED_SUFFIXES:
+                    logger.warning(
+                        "Ignoring unsupported local logo file for %s: %r",
+                        context,
+                        raw,
+                    )
+                    return ""
+                assets_dir = site_dir / "assets"
+                assets_dir.mkdir(parents=True, exist_ok=True)
+                digest = hashlib.sha256(str(resolved).encode("utf-8")).hexdigest()[:10]
+                safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", resolved.name)
+                target_name = f"{digest}-{safe_name}"
+                target_path = assets_dir / target_name
+                shutil.copy2(resolved, target_path)
+                try:
+                    target_path.chmod(0o644)
+                except OSError:
+                    pass
+                return f"/assets/{target_name}"
+        except OSError:
+            logger.warning("Could not copy local logo for %s from %r", context, raw)
+            return ""
+
+    if raw.startswith("/"):
+        return raw
+
+    # Reject path traversal and dotfiles in relative paths; normalize to site_dir-relative URL path
+    normalized = raw
+    while normalized.startswith("./"):
+        normalized = normalized[2:]
+    parts = normalized.split("/")
+    if not normalized or any(part in ("", ".", "..") or part.startswith(".") for part in parts):
+        logger.warning("Ignoring unsafe relative logo path for %s: %r", context, raw)
+        return ""
+    return f"/{normalized}"
+
+
+def build_portal_config(settings: dict, site_dir: Path | None = None) -> dict[str, object]:
+    """Return normalized portal branding settings for the landing page."""
+    raw = settings.get("portal")
+    portal_settings = raw if isinstance(raw, dict) else {}
+
+    prefix = _clean_text(portal_settings.get("prefix"))
+    suffix = _clean_text(portal_settings.get("suffix"))
+    explicit_name = _clean_text(portal_settings.get("name"))
+
+    if explicit_name:
+        name = explicit_name
+        if not prefix and not suffix:
+            prefix = explicit_name
+            suffix = ""
+    elif prefix or suffix:
+        name = f"{prefix} {suffix}".strip() if (prefix and suffix) else (prefix or suffix)
+    else:
+        name = str(DEFAULT_PORTAL_CONFIG["name"])
+        prefix = str(DEFAULT_PORTAL_CONFIG["prefix"])
+        suffix = str(DEFAULT_PORTAL_CONFIG["suffix"])
+
+    raw_mark = _clean_text(portal_settings.get("logo_mark"))
+    if raw_mark:
+        logo_mark = raw_mark[:2]
+    else:
+        source = prefix or name
+        logo_mark = source[:1] if source else "a"
+
+    raw_logo_url = _clean_text(portal_settings.get("logo_url"))
+    logo_url = _resolve_logo_url(raw_logo_url, site_dir, "portal.logo_url")
+
+    theme_color = _clean_color(
+        portal_settings.get("theme_color"),
+        str(DEFAULT_PORTAL_CONFIG["theme_color"]),
+    )
+    background_color = _clean_color(
+        portal_settings.get("background_color"),
+        str(DEFAULT_PORTAL_CONFIG["background_color"]),
+    )
+    dark_background_color = _clean_color(
+        portal_settings.get("dark_background_color"),
+        str(DEFAULT_PORTAL_CONFIG["dark_background_color"]),
+    )
+    ink_color = _clean_color(
+        portal_settings.get("ink_color"),
+        str(DEFAULT_PORTAL_CONFIG["ink_color"]),
+    )
+    card_color = _clean_color(
+        portal_settings.get("card_color"),
+        str(DEFAULT_PORTAL_CONFIG["card_color"]),
+    )
+    raw_default_theme = _clean_text(portal_settings.get("default_theme")).lower()
+    if raw_default_theme in VALID_DEFAULT_THEMES:
+        default_theme = raw_default_theme
+    else:
+        if raw_default_theme:
+            logger.warning(
+                "Ignoring invalid portal.default_theme %r; using 'light'",
+                raw_default_theme,
+            )
+        default_theme = str(DEFAULT_PORTAL_CONFIG["default_theme"])
+
+    tagline = _clean_text(
+        portal_settings.get("tagline"),
+        str(DEFAULT_PORTAL_CONFIG["tagline"]),
+    )
+    tagline_accent = _clean_text(
+        portal_settings.get("tagline_accent"),
+        str(DEFAULT_PORTAL_CONFIG["tagline_accent"])
+        if "tagline" not in portal_settings
+        else "",
+    )
+    description = _clean_text(
+        portal_settings.get("description"),
+        str(DEFAULT_PORTAL_CONFIG["description"]),
+    )
+    top_note = _clean_text(
+        portal_settings.get("top_note"),
+        str(DEFAULT_PORTAL_CONFIG["top_note"]),
+    )
+    footer_text = _clean_text(
+        portal_settings.get("footer_text"),
+        str(DEFAULT_PORTAL_CONFIG["footer_text"]),
+    )
+    footer_meta = _clean_text(portal_settings.get("footer_meta")) or name.upper()
+    docs_title = _clean_text(
+        portal_settings.get("docs_title"),
+        str(DEFAULT_PORTAL_CONFIG["docs_title"]),
+    )
+    services_title = _clean_text(
+        portal_settings.get("services_title"),
+        str(DEFAULT_PORTAL_CONFIG["services_title"]),
+    )
+    open_new_tab_raw = portal_settings.get("open_services_in_new_tab")
+    open_services_in_new_tab = (
+        open_new_tab_raw
+        if isinstance(open_new_tab_raw, bool)
+        else bool(DEFAULT_PORTAL_CONFIG["open_services_in_new_tab"])
+    )
+
+    return {
+        "name": name,
+        "prefix": prefix,
+        "suffix": suffix,
+        "logo_url": logo_url,
+        "logo_mark": logo_mark,
+        "theme_color": theme_color,
+        "background_color": background_color,
+        "dark_background_color": dark_background_color,
+        "ink_color": ink_color,
+        "card_color": card_color,
+        "default_theme": default_theme,
+        "tagline": tagline,
+        "tagline_accent": tagline_accent,
+        "description": description,
+        "top_note": top_note,
+        "footer_text": footer_text,
+        "footer_meta": footer_meta,
+        "docs_title": docs_title,
+        "services_title": services_title,
+        "open_services_in_new_tab": open_services_in_new_tab,
+    }
+
+
+def _resolve_service_url(value: object, base_url: str = "") -> str:
+    """Validate a service URL and resolve leading-/ paths against site_url."""
+    raw = _clean_text(value)
+    if not _is_safe_url(raw):
+        return ""
+    if raw.startswith("/") and base_url:
+        return f"{base_url.rstrip('/')}{raw}"
+    return raw
+
+
+def build_services_catalog(
+    services: object,
+    site_dir: Path | None = None,
+    base_url: str = "",
+) -> list[dict[str, str]]:
+    """Validate and normalize service showcase entries from config."""
+    if not isinstance(services, list):
+        if services is not None:
+            logger.warning("Ignoring invalid services config: expected a list")
+        return []
+
+    catalog: list[dict[str, str]] = []
+    seen_ids: set[str] = set()
+    for index, entry in enumerate(services):
+        if not isinstance(entry, dict):
+            logger.warning("Skipping service entry #%d: expected a mapping", index + 1)
+            continue
+
+        raw_name = _clean_text(entry.get("name"))
+        raw_label = _clean_text(entry.get("label"))
+        name = raw_name or raw_label
+        if not name:
+            logger.warning("Skipping service entry #%d without a name or label", index + 1)
+            continue
+
+        key = name.lower()
+        if key in seen_ids:
+            logger.warning("Duplicate service '%s' found; first entry wins", name)
+            continue
+
+        raw_url = _clean_text(entry.get("url"))
+        url = _resolve_service_url(raw_url, base_url=base_url)
+        if not url:
+            logger.warning("Skipping service '%s' with missing or unsafe url %r", name, raw_url)
+            continue
+
+        raw_logo = _clean_text(entry.get("logo"))
+        logo = _resolve_logo_url(raw_logo, site_dir, f"service '{name}'")
+
+        label = raw_label or name
+        description = _clean_text(entry.get("description"))
+        category = _clean_text(entry.get("category"))
+
+        item: dict[str, str] = {
+            "name": name,
+            "label": label,
+            "url": url,
+            "logo": logo,
+            "description": description,
+        }
+        if category:
+            item["category"] = category
+        seen_ids.add(key)
+        catalog.append(item)
+
+    return catalog
+
+
+def install_portal_assets(settings: dict, site_dir: Path) -> int:
+    """Copy allowed image assets from portal.assets_dir into {site_dir}/assets/."""
+    raw = settings.get("portal")
+    portal_settings = raw if isinstance(raw, dict) else {}
+    raw_dir = _clean_text(portal_settings.get("assets_dir"))
+    if not raw_dir:
+        return 0
+
+    src_dir = Path(raw_dir)
+    if not src_dir.is_dir():
+        logger.warning("Skipping portal.assets_dir (not a directory): %s", src_dir)
+        return 0
+
+    src_resolved = src_dir.resolve()
+    dest_dir = site_dir / "assets"
+    dest_dir.parent.mkdir(parents=True, exist_ok=True)
+    tmp_dir = Path(tempfile.mkdtemp(prefix=".tmp-assets-", dir=str(site_dir)))
+    count = 0
+    try:
+        for current_root, dirnames, filenames in os.walk(src_resolved, followlinks=False):
+            dirnames[:] = [d for d in dirnames if not d.startswith(".")]
+            for filename in filenames:
+                if filename.startswith("."):
+                    continue
+                src_file = Path(current_root) / filename
+                if src_file.suffix.lower() not in ASSET_ALLOWED_SUFFIXES:
+                    continue
+                if src_file.is_symlink():
+                    try:
+                        resolved = src_file.resolve()
+                    except OSError:
+                        continue
+                    if not resolved.is_relative_to(src_resolved) or not resolved.is_file():
+                        continue
+                    copy_from = resolved
+                elif src_file.is_file():
+                    copy_from = src_file
+                else:
+                    continue
+                rel = src_file.relative_to(src_resolved)
+                target = tmp_dir / rel
+                target.parent.mkdir(parents=True, exist_ok=True)
+                shutil.copy2(copy_from, target)
+                try:
+                    target.chmod(0o644)
+                except OSError:
+                    pass
+                count += 1
+
+        try:
+            tmp_dir.chmod(0o755)
+        except OSError:
+            pass
+        if dest_dir.exists() or dest_dir.is_symlink():
+            if dest_dir.is_symlink() or dest_dir.is_file():
+                dest_dir.unlink()
+            else:
+                shutil.rmtree(dest_dir)
+        os.replace(tmp_dir, dest_dir)
+        logger.info("Installed %d portal asset(s) from %s", count, src_dir)
+        return count
+    except Exception:
+        shutil.rmtree(tmp_dir, ignore_errors=True)
+        logger.exception("Failed to install portal assets from %s", src_dir)
+        return 0
+
+
+def write_portal_config(settings: dict, site_dir: Path) -> None:
+    """Atomically write portal branding and services metadata to portal.json."""
+    portal_path = site_dir / "portal.json"
+    temp_path = portal_path.with_suffix(".json.tmp")
+    base_url = _clean_text(settings.get("site_url")).rstrip("/")
+    payload = {
+        "portal": build_portal_config(settings, site_dir=site_dir),
+        "services": build_services_catalog(
+            settings.get("services"),
+            site_dir=site_dir,
+            base_url=base_url,
+        ),
+    }
+    temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+    os.replace(temp_path, portal_path)
+
+
 def write_catalog(repositories: list[dict], site_dir: Path) -> None:
     """Atomically update the public JSON catalog for the landing page."""
     catalog_path = site_dir / "catalog.json"
@@ -1006,6 +1420,8 @@ def main() -> None:
         len(repositories),
         len(settings.get("repositories", []))
     )
+    install_portal_assets(settings, site_dir)
+    write_portal_config(settings, site_dir)
     write_catalog(repositories, site_dir)
 
     nginx_proc = start_nginx()
