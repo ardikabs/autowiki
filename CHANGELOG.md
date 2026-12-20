@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.0](https://github.com/ardikabs/autowiki/compare/v0.5.0...v0.6.0) (2026-12-20)
+
+
+### Features
+
+* add configurable portal branding and services launcher ([#17](https://github.com/ardikabs/autowiki/issues/17)) ([55cd9dc](https://github.com/ardikabs/autowiki/commit/55cd9dcfb9556c007342a336acb025ec255a3e4a))
+
 ## [0.5.0](https://github.com/ardikabs/autowiki/compare/v0.4.0...v0.5.0) (2026-11-18)
 
 
