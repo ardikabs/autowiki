@@ -360,7 +360,10 @@ class CatalogTests(unittest.TestCase):
 
             install_landing_page(site_dir)
 
-            self.assertIn("Your engineering wiki", (site_dir / "index.html").read_text())
+            self.assertIn(
+                "Your engineering wiki,",
+                (site_dir / "index.html").read_text(),
+            )
             self.assertTrue((site_dir / "autowiki-nav.js").is_file())
             self.assertIn("autowiki-nav-root", (site_dir / "autowiki-nav.js").read_text())
 
@@ -372,7 +375,7 @@ class CatalogTests(unittest.TestCase):
 
             not_found_page = site_dir / "404.html"
             self.assertTrue(not_found_page.is_file())
-            self.assertIn("This page isn’t here.", not_found_page.read_text())
+            self.assertIn("This page is not here.", not_found_page.read_text())
 
     def test_preserves_existing_not_found_page(self):
         with tempfile.TemporaryDirectory() as temp_dir:
@@ -708,6 +711,223 @@ class StaticModeTests(unittest.TestCase):
                         base_url="https://docs.example.test",
                     )
             self.assertEqual((out / "index.html").read_text(), "old")
+
+
+class PortalAndServicesConfigTests(unittest.TestCase):
+    def test_default_portal_config_matches_autowiki_defaults(self):
+        cfg = runner.build_portal_config({})
+        self.assertEqual(cfg["name"], "autowiki")
+        self.assertEqual(cfg["prefix"], "auto")
+        self.assertEqual(cfg["suffix"], "wiki")
+        self.assertEqual(cfg["theme_color"], "#315fce")
+        self.assertEqual(cfg["background_color"], "#f5f3ed")
+        self.assertEqual(cfg["footer_meta"], "AUTOWIKI")
+        self.assertTrue(cfg["open_services_in_new_tab"])
+
+    def test_custom_portal_config_derives_name_from_prefix_and_suffix(self):
+        cfg = runner.build_portal_config({
+            "portal": {
+                "prefix": "Developer",
+                "suffix": "Portal",
+                "theme_color": "#0F766E",
+                "background_color": "#ffffff",
+                "tagline": "Developer Portal",
+                "logo_url": "/assets/logo.svg",
+                "open_services_in_new_tab": False,
+            }
+        })
+        self.assertEqual(cfg["name"], "Developer Portal")
+        self.assertEqual(cfg["logo_mark"], "D")
+        self.assertEqual(cfg["theme_color"], "#0f766e")
+        self.assertEqual(cfg["logo_url"], "/assets/logo.svg")
+        self.assertEqual(cfg["footer_meta"], "DEVELOPER PORTAL")
+        self.assertFalse(cfg["open_services_in_new_tab"])
+
+    def test_portal_config_rejects_unsafe_colors_and_logo_url(self):
+        cfg = runner.build_portal_config({
+            "portal": {
+                "name": "Team Portal",
+                "theme_color": "red; background:url(x)",
+                "background_color": "not-a-color",
+                "logo_url": "javascript:alert(1)",
+            }
+        })
+        self.assertEqual(cfg["theme_color"], "#315fce")
+        self.assertEqual(cfg["background_color"], "#f5f3ed")
+        self.assertEqual(cfg["logo_url"], "")
+
+    def test_build_services_catalog_validates_deduplicates_and_sanitizes(self):
+        services = runner.build_services_catalog([
+            {
+                "name": "grafana",
+                "label": "Grafana",
+                "url": "https://grafana.example.com",
+                "logo": "https://grafana.example.com/icon.svg",
+                "description": "Dashboards and alerts.",
+                "category": "observability",
+            },
+            {
+                "name": "grafana",
+                "url": "https://duplicate.example.com",
+            },
+            {
+                "name": "api",
+                "url": "/api-explorer/",
+                "logo": "javascript:alert(1)",
+            },
+            {
+                "name": "bad-scheme",
+                "url": "javascript:void(0)",
+            },
+            {
+                "name": "protocol-relative",
+                "url": "//evil.example.com/phish",
+            },
+            {
+                "description": "Missing name and url",
+            },
+        ])
+        self.assertEqual(len(services), 2)
+        self.assertEqual(services[0]["label"], "Grafana")
+        self.assertEqual(services[0]["category"], "observability")
+        self.assertEqual(services[1]["name"], "api")
+        self.assertEqual(services[1]["url"], "/api-explorer/")
+        self.assertEqual(services[1]["logo"], "")
+
+    def test_write_portal_config_writes_valid_json(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            runner.write_portal_config(
+                {
+                    "portal": {"name": "Our-Service Portal", "theme_color": "#1d4ed8"},
+                    "services": [
+                        {
+                            "name": "status",
+                            "url": "https://status.example.com",
+                            "description": "Service health status.",
+                        }
+                    ],
+                },
+                site_dir,
+            )
+            data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["portal"]["name"], "Our-Service Portal")
+            self.assertEqual(data["portal"]["theme_color"], "#1d4ed8")
+            self.assertEqual(len(data["services"]), 1)
+            self.assertEqual(data["services"][0]["name"], "status")
+
+    def test_portal_config_supports_theme_overrides_and_validates_default_theme(self):
+        cfg = runner.build_portal_config({
+            "portal": {
+                "default_theme": "system",
+                "dark_background_color": "#101210",
+                "ink_color": "#111111",
+                "card_color": "#fdfdfd",
+            }
+        })
+        self.assertEqual(cfg["default_theme"], "system")
+        self.assertEqual(cfg["dark_background_color"], "#101210")
+        self.assertEqual(cfg["ink_color"], "#111111")
+        self.assertEqual(cfg["card_color"], "#fdfdfd")
+
+        custom_tagline = runner.build_portal_config({
+            "portal": {"tagline": "The platform documentation and tools, built to stay current."}
+        })
+        self.assertEqual(custom_tagline["tagline_accent"], "")
+
+        accented = runner.build_portal_config({
+            "portal": {
+                "tagline": "The platform documentation and tools, built to stay current.",
+                "tagline_accent": "built to stay current.",
+            }
+        })
+        self.assertEqual(accented["tagline_accent"], "built to stay current.")
+
+        fallback = runner.build_portal_config({"portal": {"default_theme": "midnight"}})
+        self.assertEqual(fallback["default_theme"], "light")
+
+    def test_install_portal_assets_copies_only_allowed_images(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            assets_src = root / "assets-src"
+            assets_src.mkdir()
+            (assets_src / "logo.svg").write_text("<svg/>", encoding="utf-8")
+            (assets_src / "icon.png").write_bytes(b"png")
+            (assets_src / "secret.txt").write_text("nope", encoding="utf-8")
+            (assets_src / ".hidden.svg").write_text("<svg/>", encoding="utf-8")
+            site_dir = root / "site"
+            site_dir.mkdir()
+
+            copied = runner.install_portal_assets(
+                {"portal": {"assets_dir": str(assets_src)}},
+                site_dir,
+            )
+            self.assertEqual(copied, 2)
+            self.assertTrue((site_dir / "assets" / "logo.svg").is_file())
+            self.assertTrue((site_dir / "assets" / "icon.png").is_file())
+            self.assertFalse((site_dir / "assets" / "secret.txt").exists())
+            self.assertFalse((site_dir / "assets" / ".hidden.svg").exists())
+
+    def test_resolve_logo_url_copies_absolute_local_file_and_normalizes_relative_paths(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            external_dir = root / "logos"
+            external_dir.mkdir()
+            logo_file = external_dir / "grafana.svg"
+            logo_file.write_text("<svg/>", encoding="utf-8")
+            bad_file = external_dir / "notes.txt"
+            bad_file.write_text("nope", encoding="utf-8")
+            site_dir = root / "site"
+            site_dir.mkdir()
+
+            cfg = runner.build_portal_config(
+                {"portal": {"logo_url": str(logo_file)}},
+                site_dir=site_dir,
+            )
+            self.assertTrue(str(cfg["logo_url"]).startswith("/assets/"))
+            self.assertTrue(str(cfg["logo_url"]).endswith("-grafana.svg"))
+            copied_path = site_dir / str(cfg["logo_url"]).lstrip("/")
+            self.assertTrue(copied_path.is_file())
+
+            services = runner.build_services_catalog(
+                [
+                    {"name": "ext", "url": "https://a.test", "logo": str(logo_file)},
+                    {"name": "rel", "url": "https://b.test", "logo": "assets/b.png"},
+                    {"name": "dotrel", "url": "https://c.test", "logo": "./assets/c.svg"},
+                    {"name": "trav", "url": "https://d.test", "logo": "../secret.svg"},
+                    {"name": "badext", "url": "https://e.test", "logo": str(bad_file)},
+                    {"name": "hidden", "url": "https://f.test", "logo": ".hidden.svg"},
+                ],
+                site_dir=site_dir,
+            )
+            by_name = {s["name"]: s["logo"] for s in services}
+            self.assertTrue(by_name["ext"].startswith("/assets/"))
+            self.assertEqual(by_name["rel"], "/assets/b.png")
+            self.assertEqual(by_name["dotrel"], "/assets/c.svg")
+            self.assertEqual(by_name["trav"], "")
+            self.assertEqual(by_name["badext"], "")
+            self.assertEqual(by_name["hidden"], "")
+
+    def test_service_relative_url_resolves_against_site_url(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            runner.write_portal_config(
+                {
+                    "site_url": "https://portal.example.com/",
+                    "services": [
+                        {"name": "internal", "url": "/my-internal-service"},
+                        {"name": "external", "url": "https://grafana.example.com"},
+                    ],
+                },
+                site_dir,
+            )
+            data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            by_name = {s["name"]: s["url"] for s in data["services"]}
+            self.assertEqual(
+                by_name["internal"],
+                "https://portal.example.com/my-internal-service",
+            )
+            self.assertEqual(by_name["external"], "https://grafana.example.com")
 
 
 if __name__ == "__main__":

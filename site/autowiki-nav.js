@@ -28,6 +28,86 @@
   }
 
   const portalUrl = resolvePortalUrl();
+  const HEX_COLOR = /^#(?:[0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/;
+
+  function escapeHtml(value) {
+    return String(value ?? "").replace(/[&<>"']/g, (char) => ({
+      "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;"
+    })[char]);
+  }
+
+  function safeUrl(value) {
+    if (typeof value !== "string") return "";
+    const trimmed = value.trim();
+    if (!trimmed) return "";
+    if (trimmed.startsWith("/") && !trimmed.startsWith("//")) return trimmed;
+    try {
+      const parsed = new URL(trimmed, window.location.href);
+      return parsed.protocol === "http:" || parsed.protocol === "https:" ? trimmed : "";
+    } catch (_) {
+      return "";
+    }
+  }
+
+  let cachedPortal = null;
+
+  function applyPortalToWidget(shadow, link, cfg) {
+    if (!cfg || typeof cfg !== "object") return;
+    const name = cfg.name || "autowiki";
+    const accent = HEX_COLOR.test(cfg.theme_color || "") ? cfg.theme_color : "#315fce";
+    shadow.host.style.setProperty("--autowiki-accent", accent);
+
+    link.setAttribute("aria-label", `Back to ${name}`);
+    link.title = `Back to ${name}`;
+
+    const markEl = shadow.querySelector(".brand-mark");
+    if (markEl) {
+      const fallbackMark = (cfg.logo_mark || name).slice(0, 2);
+      const logoUrl = safeUrl(cfg.logo_url);
+      if (logoUrl) {
+        markEl.classList.add("has-image");
+        markEl.textContent = "";
+        const img = document.createElement("img");
+        img.src = logoUrl;
+        img.alt = "";
+        img.addEventListener("error", () => {
+          markEl.classList.remove("has-image");
+          markEl.textContent = fallbackMark;
+        }, { once: true });
+        markEl.appendChild(img);
+      } else {
+        markEl.classList.remove("has-image");
+        markEl.textContent = fallbackMark;
+      }
+    }
+
+    const nameEl = shadow.querySelector(".brand-name");
+    if (nameEl) {
+      if (cfg.prefix && cfg.suffix) {
+        const sp = name.includes(" ") ? " " : "";
+        nameEl.innerHTML = `<span class="brand-auto">${escapeHtml(cfg.prefix)}</span>${sp}${escapeHtml(cfg.suffix)}`;
+      } else {
+        nameEl.innerHTML = `<span class="brand-auto">${escapeHtml(name)}</span>`;
+      }
+    }
+  }
+
+  function loadPortalConfig(shadow, link) {
+    if (cachedPortal) {
+      applyPortalToWidget(shadow, link, cachedPortal);
+      return;
+    }
+    const url = `${portalUrl}portal.json`;
+    fetch(url, { cache: "no-store" })
+      .then((res) => (res.ok ? res.json() : null))
+      .then((data) => {
+        if (data && data.portal && typeof data.portal === "object") {
+          cachedPortal = data.portal;
+          applyPortalToWidget(shadow, link, cachedPortal);
+        }
+      })
+      .catch(() => {});
+  }
 
   function isPortalPage() {
     try {
@@ -106,8 +186,8 @@
 
       .widget:hover {
         transform: translateY(-2px);
-        border-color: #315fce;
-        box-shadow: 0 8px 24px rgba(49, 95, 206, 0.16), 0 2px 6px rgba(49, 95, 206, 0.08);
+        border-color: var(--autowiki-accent, #315fce);
+        box-shadow: 0 8px 24px rgba(34, 37, 31, 0.14), 0 2px 6px rgba(34, 37, 31, 0.08);
         background: #ffffff;
       }
 
@@ -116,7 +196,7 @@
       }
 
       .widget:focus-visible {
-        outline: 2px solid #315fce;
+        outline: 2px solid var(--autowiki-accent, #315fce);
         outline-offset: 2px;
       }
 
@@ -125,14 +205,26 @@
         place-items: center;
         width: 24px;
         height: 24px;
-        background: #315fce;
+        overflow: hidden;
+        background: var(--autowiki-accent, #315fce);
         color: #ffffff;
         border-radius: 7px;
         font-family: "Manrope", -apple-system, sans-serif;
-        font-size: 14px;
+        font-size: 13px;
         font-weight: 800;
         line-height: 1;
         flex-shrink: 0;
+      }
+
+      .brand-mark.has-image {
+        background: transparent;
+      }
+
+      .brand-mark img {
+        width: 100%;
+        height: 100%;
+        object-fit: contain;
+        display: block;
       }
 
       .brand-name {
@@ -144,7 +236,7 @@
       }
 
       .brand-auto {
-        color: #315fce;
+        color: var(--autowiki-accent, #315fce);
       }
 
       .divider {
@@ -165,7 +257,7 @@
       }
 
       .widget:hover .back-action {
-        color: #315fce;
+        color: var(--autowiki-accent, #315fce);
       }
 
       .back-arrow {
@@ -241,6 +333,7 @@
     shadow.appendChild(link);
 
     document.body.appendChild(host);
+    loadPortalConfig(shadow, link);
   }
 
   if (document.readyState === "loading") {

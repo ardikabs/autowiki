@@ -1,0 +1,14 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 128 128" width="128" height="128" role="img" aria-label="autowiki logo">
+  <title>autowiki</title>
+  <rect width="128" height="128" rx="28" fill="#315fce"/>
+  <!-- Left and right wiki pages forming an open book -->
+  <path d="M28 40c0-4.4 3.6-8 8-8h18c5.5 0 10 4.5 10 10v52c-3.8-3.8-9-6-14.5-6H36c-4.4 0-8-3.6-8-8V40Z" fill="#f5f3ed"/>
+  <path d="M100 40c0-4.4-3.6-8-8-8H74c-5.5 0-10 4.5-10 10v52c3.8-3.8 9-6 14.5-6H92c4.4 0 8-3.6 8-8V40Z" fill="#ffffff"/>
+  <!-- Subtle page lines on right page -->
+  <rect x="74" y="47" width="16" height="5" rx="2.5" fill="#315fce" opacity="0.32"/>
+  <rect x="74" y="59" width="16" height="5" rx="2.5" fill="#315fce" opacity="0.32"/>
+  <rect x="74" y="71" width="11" height="5" rx="2.5" fill="#315fce" opacity="0.32"/>
+  <!-- Forward sync notch on left page -->
+  <path d="M40 52h12m0 0-4.5-4.5M52 52l-4.5 4.5" stroke="#315fce" stroke-width="5" stroke-linecap="round" stroke-linejoin="round" fill="none"/>
+  <rect x="38" y="69" width="16" height="5" rx="2.5" fill="#315fce" opacity="0.28"/>
+</svg>
