@@ -930,5 +930,38 @@ class PortalAndServicesConfigTests(unittest.TestCase):
             self.assertEqual(by_name["external"], "https://grafana.example.com")
 
 
+class GitCommandTests(unittest.TestCase):
+    def test_fetch_does_not_start_detached_maintenance(self):
+        # A detached `git maintenance` outlives the worker and is reparented
+        # to the container's PID 1, where it is never reaped.
+        with tempfile.TemporaryDirectory() as temp_dir:
+            root = Path(temp_dir)
+            source = root / "source"
+            checkout = root / "checkout"
+            trace = root / "trace.log"
+            subprocess.run(
+                ["git", "init", "--quiet", "-b", "main", str(source)], check=True
+            )
+            subprocess.run(
+                [
+                    "git", "-C", str(source),
+                    "-c", "user.name=Test", "-c", "user.email=test@example.com",
+                    "commit", "--quiet", "--allow-empty", "-m", "init",
+                ],
+                check=True,
+            )
+            checkout.mkdir()
+            runner.git(checkout, "init", "--quiet")
+            runner.git(checkout, "remote", "add", "origin", source.as_uri())
+
+            with patch.dict(os.environ, {"GIT_TRACE": str(trace)}):
+                runner.git(
+                    checkout, "fetch", "--depth=1", "--force", "--no-tags",
+                    "origin", "main",
+                )
+
+            self.assertNotIn("maintenance run", trace.read_text(encoding="utf-8"))
+
+
 if __name__ == "__main__":
     unittest.main()

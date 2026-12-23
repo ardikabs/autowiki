@@ -12,6 +12,7 @@ RUN apk add --no-cache \
       py3.12-pip \
       nginx \
       git \
+      tini \
       ca-certificates \
     && (getent group nginx || addgroup -S nginx) \
     && (getent passwd nginx || adduser -S -D -h /var/cache/nginx -s /sbin/nologin -G nginx nginx) \
@@ -38,4 +39,6 @@ RUN mkdir -p /srv/docs /repos /run /tmp/nginx/client_temp /var/lib/nginx/tmp /va
 
 EXPOSE 8080
 
+# tini reaps processes orphaned by build tools; Python as PID 1 would not.
+ENTRYPOINT ["/sbin/tini", "--"]
 CMD ["/opt/venv/bin/python", "/app/runner.py"]

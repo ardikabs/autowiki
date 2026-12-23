@@ -270,8 +270,10 @@ def is_stop_requested() -> bool:
 
 def git(checkout_dir: Path, *args: str) -> str:
     """Run Git without logging its arguments, which could contain credentials."""
+    # Auto maintenance detaches from the worker and outlives it; checkouts are
+    # shallow and re-fetched each poll, so it buys nothing.
     result = subprocess.run(
-        ["git", "-C", str(checkout_dir), *args],
+        ["git", "-c", "maintenance.auto=false", "-C", str(checkout_dir), *args],
         capture_output=True,
         text=True,
         check=False,
