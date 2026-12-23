@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.6.1](https://github.com/ardikabs/autowiki/compare/v0.6.0...v0.6.1) (2026-12-23)
+
+
+### Bug Fixes
+
+* reap orphaned processes and disable git auto maintenance ([#19](https://github.com/ardikabs/autowiki/issues/19)) ([0a41f0b](https://github.com/ardikabs/autowiki/commit/0a41f0bf3430523aa0faf37abb37696f46dfa9d1))
+
 ## [0.6.0](https://github.com/ardikabs/autowiki/compare/v0.5.0...v0.6.0) (2026-12-20)
 
 
