@@ -1,5 +1,13 @@
 # Changelog
 
+## [0.7.0](https://github.com/ardikabs/autowiki/compare/v0.6.1...v0.7.0) (2026-12-27)
+
+
+### Features
+
+* cache remote logos locally and use relative nginx redirects ([#22](https://github.com/ardikabs/autowiki/issues/22)) ([72aea6e](https://github.com/ardikabs/autowiki/commit/72aea6ee3f6637ec9057ab46dc66f59c7124f72d))
+* expose build, uptime, and runtime metadata at /_sys/info ([#24](https://github.com/ardikabs/autowiki/issues/24)) ([d3dc019](https://github.com/ardikabs/autowiki/commit/d3dc019c9536a6a04df7288c597ded90312a3f3e))
+
 ## [0.6.1](https://github.com/ardikabs/autowiki/compare/v0.6.0...v0.6.1) (2026-12-23)
 
 
