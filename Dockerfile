@@ -37,6 +37,15 @@ COPY conf/nginx.conf /etc/nginx/nginx.conf
 RUN mkdir -p /srv/docs /repos /run /tmp/nginx/client_temp /var/lib/nginx/tmp /var/log/nginx \
     && chown -R nginx:nginx /var/lib/nginx /var/log/nginx /tmp/nginx
 
+ARG COMMIT=unknown
+ARG BUILD_TIME=unknown
+
+LABEL org.opencontainers.image.revision="${COMMIT}" \
+      org.opencontainers.image.created="${BUILD_TIME}"
+
+ENV AUTOWIKI_COMMIT="${COMMIT}" \
+    AUTOWIKI_BUILD_TIME="${BUILD_TIME}"
+
 EXPOSE 8080
 
 # tini reaps processes orphaned by build tools; Python as PID 1 would not.
