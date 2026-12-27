@@ -46,6 +46,12 @@ portal:
   # Lets you serve portal and service logos without external CDNs.
   # assets_dir: "/etc/portal-assets"
 
+  # Cache remote http(s) portal/service logos locally under {site_dir}/_cache/logos/
+  # and revalidate on startup and each poll via ETag/Last-Modified (default: true).
+  # Nginx serves cached logos and /assets/ with Cache-Control: no-cache for browser
+  # caching with immediate hot reload when origin content changes.
+  cache_remote_logos: true
+
   # Hex accent, canvas, text, and card colors (#RGB or #RRGGBB).
   theme_color: "#315fce"
   background_color: "#f5f3ed"

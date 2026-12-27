@@ -14,7 +14,9 @@ import threading
 import time
 from pathlib import Path
 from typing import TextIO
-from urllib.parse import urlsplit
+import urllib.error
+import urllib.request
+from urllib.parse import urlsplit, urlunsplit
 
 import yaml
 from mkdocs.commands.build import build
@@ -65,6 +67,34 @@ VALID_DEFAULT_THEMES = frozenset({"light", "dark", "system"})
 ASSET_ALLOWED_SUFFIXES = frozenset({
     ".svg", ".png", ".jpg", ".jpeg", ".gif", ".webp", ".avif", ".ico",
 })
+
+LOGO_CACHE_REL_DIR = Path("_cache") / "logos"
+LOGO_CACHE_URL_PREFIX = "/_cache/logos"
+MAX_REMOTE_LOGO_BYTES = 2 * 1024 * 1024  # 2 MiB
+REMOTE_LOGO_TIMEOUT_SECONDS = 10
+_CACHED_LOGO_FILENAME = re.compile(r"^[0-9a-f]{16}\.[a-z0-9]+$")
+LOGO_CONTENT_TYPE_EXTS: dict[str, str] = {
+    "image/svg+xml": ".svg",
+    "image/png": ".png",
+    "image/jpeg": ".jpg",
+    "image/jpg": ".jpg",
+    "image/gif": ".gif",
+    "image/webp": ".webp",
+    "image/avif": ".avif",
+    "image/x-icon": ".ico",
+    "image/vnd.microsoft.icon": ".ico",
+}
+_GENERIC_LOGO_CONTENT_TYPES = frozenset({
+    "",
+    "application/octet-stream",
+    "binary/octet-stream",
+    "text/plain",
+    "application/xml",
+    "text/xml",
+})
+_portal_config_lock = threading.Lock()
+_logo_sync_lock = threading.Lock()
+_logo_sync_thread: threading.Thread | None = None
 
 DEFAULT_PORTAL_CONFIG: dict[str, object] = {
     "name": "autowiki",
@@ -887,10 +917,427 @@ def _clean_color(value: object, fallback: str) -> str:
     return fallback
 
 
-def _resolve_logo_url(value: object, site_dir: Path | None, context: str) -> str:
+def _is_remote_logo_caching_enabled(settings: dict) -> bool:
+    raw = settings.get("portal")
+    portal_settings = raw if isinstance(raw, dict) else {}
+    enabled = portal_settings.get("cache_remote_logos")
+    if isinstance(enabled, bool):
+        return enabled
+    return True
+
+
+def _redact_url_for_log(url: str) -> str:
+    parsed = urlsplit(url)
+    if parsed.username is None and parsed.password is None:
+        return url
+    host = parsed.hostname or ""
+    if ":" in host and not host.startswith("["):
+        host = f"[{host}]"
+    netloc = f"{host}:{parsed.port}" if parsed.port is not None else host
+    return urlunsplit((parsed.scheme, netloc, parsed.path, parsed.query, ""))
+
+
+def _remote_logo_key(url: str) -> str:
+    return hashlib.sha256(url.encode("utf-8")).hexdigest()[:16]
+
+
+def _logo_cache_dir(site_dir: Path) -> Path:
+    return site_dir / LOGO_CACHE_REL_DIR
+
+
+def _read_logo_cache_meta(cache_dir: Path, key: str) -> dict | None:
+    meta_path = cache_dir / f".{key}.json"
+    if not meta_path.is_file() or meta_path.is_symlink():
+        return None
+    try:
+        data = json.loads(meta_path.read_text(encoding="utf-8"))
+    except (OSError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict):
+        return None
+    filename = data.get("filename")
+    if not isinstance(filename, str) or _CACHED_LOGO_FILENAME.fullmatch(filename) is None:
+        return None
+    return data
+
+
+def _write_logo_cache_meta(cache_dir: Path, key: str, meta: dict) -> None:
+    meta_path = cache_dir / f".{key}.json"
+    fd, tmp_name = tempfile.mkstemp(prefix=f".tmp-meta-{key}-", dir=str(cache_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            json.dump(meta, handle, indent=2)
+        os.replace(tmp_path, meta_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+
+def _lookup_cached_remote_logo(url: str, site_dir: Path) -> str | None:
+    cache_dir = _logo_cache_dir(site_dir)
+    key = _remote_logo_key(url)
+    meta = _read_logo_cache_meta(cache_dir, key)
+    if meta is None or meta.get("url") != url:
+        return None
+    filename = meta["filename"]
+    cached_file = cache_dir / filename
+    if not cached_file.is_file() or cached_file.is_symlink():
+        return None
+    return f"{LOGO_CACHE_URL_PREFIX}/{filename}"
+
+
+def _looks_like_html(data: bytes) -> bool:
+    head = data[:512].lstrip(b"\xef\xbb\xbf \t\r\n").lower()
+    if head.startswith((b"<!doctype html", b"<html")):
+        return True
+    html_pos = head.find(b"<html")
+    svg_pos = head.find(b"<svg")
+    return html_pos != -1 and (svg_pos == -1 or html_pos < svg_pos)
+
+
+def _sniff_image_extension(data: bytes) -> str | None:
+    if not data:
+        return None
+    if data.startswith(b"\x89PNG\r\n\x1a\n"):
+        return ".png"
+    if data.startswith(b"\xff\xd8\xff"):
+        return ".jpg"
+    if data.startswith((b"GIF87a", b"GIF89a")):
+        return ".gif"
+    if len(data) >= 12 and data[:4] == b"RIFF" and data[8:12] == b"WEBP":
+        return ".webp"
+    if len(data) >= 12 and data[4:8] == b"ftyp" and (
+        b"avif" in data[8:32] or b"avis" in data[8:32]
+    ):
+        return ".avif"
+    if data.startswith((b"\x00\x00\x01\x00", b"\x00\x00\x02\x00")):
+        return ".ico"
+    if not _looks_like_html(data):
+        text_head = data[:4096].decode("utf-8", errors="ignore").lstrip("\ufeff \t\r\n").lower()
+        if "<svg" in text_head and text_head.startswith(("<svg", "<?xml", "<!--", "<!doctype svg")):
+            return ".svg"
+    return None
+
+
+def _detect_logo_extension(content_type: str, data: bytes) -> str | None:
+    if not data or _looks_like_html(data):
+        return None
+    mime = content_type.split(";", 1)[0].strip().lower()
+    sniffed = _sniff_image_extension(data)
+    if mime in LOGO_CONTENT_TYPE_EXTS:
+        declared = LOGO_CONTENT_TYPE_EXTS[mime]
+        if declared == ".svg":
+            return ".svg" if sniffed == ".svg" else None
+        return sniffed or declared
+    if mime in _GENERIC_LOGO_CONTENT_TYPES:
+        return sniffed
+    return None
+
+
+class _SafeLogoRedirectHandler(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        parsed = urlsplit(newurl)
+        if parsed.scheme.lower() not in {"http", "https"} or not parsed.netloc:
+            raise urllib.error.URLError(
+                f"Refusing redirect to unsafe URL: {_redact_url_for_log(newurl)!r}"
+            )
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+def _ensure_logo_cache_dir(site_dir: Path) -> Path:
+    cache_root = site_dir / LOGO_CACHE_REL_DIR.parent
+    cache_dir = _logo_cache_dir(site_dir)
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    for directory in (cache_root, cache_dir):
+        try:
+            directory.chmod(0o755)
+        except OSError:
+            pass
+    return cache_dir
+
+
+def _collect_remote_logo_urls(settings: dict) -> list[str]:
+    urls: list[str] = []
+    seen: set[str] = set()
+
+    def add_candidate(raw: object) -> None:
+        cleaned = _clean_text(raw)
+        if not cleaned:
+            return
+        lower = cleaned.lower()
+        if not (lower.startswith("http://") or lower.startswith("https://")):
+            return
+        parsed = urlsplit(cleaned)
+        if not parsed.netloc or cleaned in seen:
+            return
+        seen.add(cleaned)
+        urls.append(cleaned)
+
+    portal_raw = settings.get("portal")
+    if isinstance(portal_raw, dict):
+        add_candidate(portal_raw.get("logo_url"))
+
+    services_raw = settings.get("services")
+    if isinstance(services_raw, list):
+        seen_service_ids: set[str] = set()
+        for entry in services_raw:
+            if not isinstance(entry, dict):
+                continue
+            name = _clean_text(entry.get("name")) or _clean_text(entry.get("label"))
+            if not name:
+                continue
+            key = name.lower()
+            if key in seen_service_ids:
+                continue
+            if not _is_safe_url(_clean_text(entry.get("url"))):
+                continue
+            seen_service_ids.add(key)
+            add_candidate(entry.get("logo"))
+
+    return urls
+
+
+def _prune_stale_cached_logos(cache_dir: Path, active_keys: set[str]) -> None:
+    if not cache_dir.is_dir():
+        return
+    try:
+        entries = list(cache_dir.iterdir())
+    except OSError:
+        return
+    for entry in entries:
+        name = entry.name
+        if name.startswith(".tmp-"):
+            continue
+        if name.startswith(".") and name.endswith(".json") and len(name) == 22:
+            key = name[1:17]
+            if key not in active_keys:
+                meta = _read_logo_cache_meta(cache_dir, key)
+                if meta is not None:
+                    (cache_dir / meta["filename"]).unlink(missing_ok=True)
+                entry.unlink(missing_ok=True)
+        elif _CACHED_LOGO_FILENAME.fullmatch(name):
+            key = name[:16]
+            if key not in active_keys:
+                entry.unlink(missing_ok=True)
+
+
+def _fetch_and_cache_remote_logo(
+    url: str,
+    site_dir: Path,
+    timeout: float = REMOTE_LOGO_TIMEOUT_SECONDS,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> bool:
+    """Fetch or revalidate one remote logo into {site_dir}/_cache/logos/.
+
+    Returns True when the local URL path mapping changed (first cache or
+    changed file extension) so callers know to rewrite portal.json.
+    """
+    cache_dir = _logo_cache_dir(site_dir)
+    key = _remote_logo_key(url)
+    meta = _read_logo_cache_meta(cache_dir, key)
+    existing_filename: str | None = None
+    existing_path: Path | None = None
+    if meta is not None and meta.get("url") == url:
+        candidate = cache_dir / meta["filename"]
+        if candidate.is_file() and not candidate.is_symlink():
+            existing_filename = meta["filename"]
+            existing_path = candidate
+
+    headers = {
+        "User-Agent": f"autowiki/{__version__}",
+        "Accept": "image/*,*/*;q=0.8",
+    }
+    if existing_path is not None and meta is not None:
+        if meta.get("etag"):
+            headers["If-None-Match"] = str(meta["etag"])
+        if meta.get("last_modified"):
+            headers["If-Modified-Since"] = str(meta["last_modified"])
+
+    request = urllib.request.Request(url, headers=headers, method="GET")
+    active_opener = opener or urllib.request.build_opener(_SafeLogoRedirectHandler())
+    safe_url = _redact_url_for_log(url)
+
+    try:
+        with active_opener.open(request, timeout=timeout) as response:
+            content_length = response.headers.get("Content-Length")
+            if content_length:
+                try:
+                    if int(content_length) > MAX_REMOTE_LOGO_BYTES:
+                        logger.warning(
+                            "Skipping remote logo %s (exceeds %d bytes)",
+                            safe_url,
+                            MAX_REMOTE_LOGO_BYTES,
+                        )
+                        return False
+                except ValueError:
+                    pass
+
+            data = response.read(MAX_REMOTE_LOGO_BYTES + 1)
+            if len(data) > MAX_REMOTE_LOGO_BYTES:
+                logger.warning(
+                    "Skipping remote logo %s (exceeds %d bytes)",
+                    safe_url,
+                    MAX_REMOTE_LOGO_BYTES,
+                )
+                return False
+
+            content_type = response.headers.get("Content-Type", "")
+            etag = response.headers.get("ETag", "") or ""
+            last_modified = response.headers.get("Last-Modified", "") or ""
+    except urllib.error.HTTPError as exc:
+        try:
+            if exc.code == 304 and existing_path is not None and meta is not None:
+                updated_meta = dict(meta)
+                if exc.headers is not None:
+                    refreshed_etag = exc.headers.get("ETag")
+                    refreshed_lm = exc.headers.get("Last-Modified")
+                    if refreshed_etag:
+                        updated_meta["etag"] = refreshed_etag
+                    if refreshed_lm:
+                        updated_meta["last_modified"] = refreshed_lm
+                updated_meta["fetched_at"] = int(time.time())
+                try:
+                    _write_logo_cache_meta(cache_dir, key, updated_meta)
+                except OSError:
+                    pass
+                return False
+            logger.warning(
+                "Could not fetch remote logo %s (HTTP %s); %s",
+                safe_url,
+                exc.code,
+                "keeping cached copy" if existing_path is not None else "using remote URL",
+            )
+            return False
+        finally:
+            exc.close()
+    except (urllib.error.URLError, TimeoutError, OSError) as exc:
+        logger.warning(
+            "Could not fetch remote logo %s (%s); %s",
+            safe_url,
+            exc,
+            "keeping cached copy" if existing_path is not None else "using remote URL",
+        )
+        return False
+
+    ext = _detect_logo_extension(content_type, data)
+    if ext is None:
+        logger.warning(
+            "Skipping remote logo %s (unsupported content type %r); %s",
+            safe_url,
+            content_type,
+            "keeping cached copy" if existing_path is not None else "using remote URL",
+        )
+        return False
+
+    new_filename = f"{key}{ext}"
+    digest = hashlib.sha256(data).hexdigest()
+    now_ts = int(time.time())
+    new_meta = {
+        "url": url,
+        "filename": new_filename,
+        "etag": etag,
+        "last_modified": last_modified,
+        "content_type": content_type.split(";", 1)[0].strip().lower(),
+        "sha256": digest,
+        "fetched_at": now_ts,
+    }
+
+    cache_dir = _ensure_logo_cache_dir(site_dir)
+    if (
+        existing_filename == new_filename
+        and existing_path is not None
+        and meta is not None
+        and meta.get("sha256") == digest
+    ):
+        # Content is identical even without a 304; preserve mtime so Nginx ETag stays stable.
+        _write_logo_cache_meta(cache_dir, key, new_meta)
+        return False
+
+    target_path = cache_dir / new_filename
+    fd, tmp_name = tempfile.mkstemp(prefix=f".tmp-{key}-", dir=str(cache_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "wb") as handle:
+            handle.write(data)
+        try:
+            tmp_path.chmod(0o644)
+        except OSError:
+            pass
+        os.replace(tmp_path, target_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+
+    if existing_path is not None and existing_filename != new_filename:
+        existing_path.unlink(missing_ok=True)
+
+    _write_logo_cache_meta(cache_dir, key, new_meta)
+    action = "Cached" if existing_path is None else "Updated cached"
+    logger.info("%s remote logo %s -> %s/%s", action, safe_url, LOGO_CACHE_URL_PREFIX, new_filename)
+    return existing_filename != new_filename
+
+
+def sync_remote_logos(
+    settings: dict,
+    site_dir: Path,
+    timeout: float = REMOTE_LOGO_TIMEOUT_SECONDS,
+    opener: urllib.request.OpenerDirector | None = None,
+) -> bool:
+    """Download or conditionally revalidate all configured remote logos."""
+    if not _is_remote_logo_caching_enabled(settings):
+        return False
+
+    urls = _collect_remote_logo_urls(settings)
+    active_keys = {_remote_logo_key(url) for url in urls}
+    _prune_stale_cached_logos(_logo_cache_dir(site_dir), active_keys)
+
+    mapping_changed = False
+    for url in urls:
+        if is_stop_requested():
+            break
+        try:
+            if _fetch_and_cache_remote_logo(url, site_dir, timeout=timeout, opener=opener):
+                mapping_changed = True
+        except Exception:
+            logger.exception("Unexpected error caching remote logo %s", _redact_url_for_log(url))
+    return mapping_changed
+
+
+def start_remote_logo_sync(settings: dict, site_dir: Path) -> threading.Thread | None:
+    """Launch a single-flight background refresh for remote logos."""
+    global _logo_sync_thread
+    if not _is_remote_logo_caching_enabled(settings):
+        return None
+    with _logo_sync_lock:
+        if _logo_sync_thread is not None and _logo_sync_thread.is_alive():
+            return _logo_sync_thread
+
+        def _worker() -> None:
+            try:
+                if sync_remote_logos(settings, site_dir) and not is_stop_requested():
+                    write_portal_config(settings, site_dir)
+            except Exception:
+                logger.exception("Remote logo sync failed")
+
+        thread = threading.Thread(target=_worker, name="remote-logo-sync", daemon=True)
+        _logo_sync_thread = thread
+        thread.start()
+        return thread
+
+
+def _resolve_logo_url(
+    value: object,
+    site_dir: Path | None,
+    context: str,
+    *,
+    cache_remote_logos: bool = True,
+) -> str:
     """Resolve a logo URL, web path relative to site_dir, or absolute local image path.
 
-    - External http(s) URLs are kept as-is.
+    - External http(s) URLs resolve to their locally cached path under
+      /_cache/logos/ when already cached on disk (and caching is enabled),
+      falling back to the external URL otherwise.
     - Absolute local filesystem paths outside site_dir (pointing to an existing
       file with an allowed image extension) are copied into {site_dir}/assets/
       and rewritten to /assets/<hash>-<filename>.
@@ -904,6 +1351,10 @@ def _resolve_logo_url(value: object, site_dir: Path | None, context: str) -> str
     if lower.startswith("http://") or lower.startswith("https://"):
         parsed = urlsplit(raw)
         if parsed.netloc:
+            if site_dir is not None and cache_remote_logos:
+                cached = _lookup_cached_remote_logo(raw, site_dir)
+                if cached is not None:
+                    return cached
             return raw
         logger.warning("Ignoring invalid logo url for %s: %r", context, raw)
         return ""
@@ -993,7 +1444,12 @@ def build_portal_config(settings: dict, site_dir: Path | None = None) -> dict[st
         logo_mark = source[:1] if source else "a"
 
     raw_logo_url = _clean_text(portal_settings.get("logo_url"))
-    logo_url = _resolve_logo_url(raw_logo_url, site_dir, "portal.logo_url")
+    logo_url = _resolve_logo_url(
+        raw_logo_url,
+        site_dir,
+        "portal.logo_url",
+        cache_remote_logos=_is_remote_logo_caching_enabled(settings),
+    )
 
     theme_color = _clean_color(
         portal_settings.get("theme_color"),
@@ -1102,6 +1558,8 @@ def build_services_catalog(
     services: object,
     site_dir: Path | None = None,
     base_url: str = "",
+    *,
+    cache_remote_logos: bool = True,
 ) -> list[dict[str, str]]:
     """Validate and normalize service showcase entries from config."""
     if not isinstance(services, list):
@@ -1135,7 +1593,12 @@ def build_services_catalog(
             continue
 
         raw_logo = _clean_text(entry.get("logo"))
-        logo = _resolve_logo_url(raw_logo, site_dir, f"service '{name}'")
+        logo = _resolve_logo_url(
+            raw_logo,
+            site_dir,
+            f"service '{name}'",
+            cache_remote_logos=cache_remote_logos,
+        )
 
         label = raw_label or name
         description = _clean_text(entry.get("description"))
@@ -1225,19 +1688,22 @@ def install_portal_assets(settings: dict, site_dir: Path) -> int:
 
 def write_portal_config(settings: dict, site_dir: Path) -> None:
     """Atomically write portal branding and services metadata to portal.json."""
-    portal_path = site_dir / "portal.json"
-    temp_path = portal_path.with_suffix(".json.tmp")
-    base_url = _clean_text(settings.get("site_url")).rstrip("/")
-    payload = {
-        "portal": build_portal_config(settings, site_dir=site_dir),
-        "services": build_services_catalog(
-            settings.get("services"),
-            site_dir=site_dir,
-            base_url=base_url,
-        ),
-    }
-    temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
-    os.replace(temp_path, portal_path)
+    with _portal_config_lock:
+        portal_path = site_dir / "portal.json"
+        temp_path = portal_path.with_suffix(".json.tmp")
+        base_url = _clean_text(settings.get("site_url")).rstrip("/")
+        cache_remote_logos = _is_remote_logo_caching_enabled(settings)
+        payload = {
+            "portal": build_portal_config(settings, site_dir=site_dir),
+            "services": build_services_catalog(
+                settings.get("services"),
+                site_dir=site_dir,
+                base_url=base_url,
+                cache_remote_logos=cache_remote_logos,
+            ),
+        }
+        temp_path.write_text(json.dumps(payload, indent=2), encoding="utf-8")
+        os.replace(temp_path, portal_path)
 
 
 def write_catalog(repositories: list[dict], site_dir: Path) -> None:
@@ -1438,6 +1904,8 @@ def main() -> None:
         while not is_stop_requested():
             now = time.monotonic()
             start_new_builds = now >= next_poll_at
+            if start_new_builds:
+                start_remote_logo_sync(settings, site_dir)
             run_poll_cycle(
                 repositories=repositories,
                 repo_dir=repo_dir,

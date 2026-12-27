@@ -54,7 +54,8 @@ All fields under `portal:` are optional:
 | `name` | string | `"autowiki"` | Full portal title used in the page title, header, 404 page, and nav pill. |
 | `prefix` | string | `"auto"` | Optional first part of the header wordmark rendered in `theme_color`. |
 | `suffix` | string | `"wiki"` | Optional second part of the header wordmark rendered in ink color. |
-| `logo_url` | string | `""` | Optional full `http(s)` URL (e.g. `https://domain.com/icon.svg`, `favicon.ico`), path **relative to `site_dir`** (e.g. `/assets/logo.svg` or `assets/logo.svg`), or **absolute local filesystem path** outside `site_dir` (e.g. `/etc/logos/portal.svg`; copied into `{site_dir}/assets/` on startup). Scaled proportionally (`object-fit: contain`); falls back to `logo_mark` and the default SVG favicon if loading fails. |
+| `logo_url` | string | `""` | Optional full `http(s)` URL (cached locally under `{site_dir}/_cache/logos/` when `cache_remote_logos` is enabled), path **relative to `site_dir`** (e.g. `/assets/logo.svg` or `assets/logo.svg`), or **absolute local filesystem path** outside `site_dir` (e.g. `/etc/logos/portal.svg`; copied into `{site_dir}/assets/` on startup). Scaled proportionally (`object-fit: contain`); falls back to `logo_mark` and the default SVG favicon if loading fails. |
+| `cache_remote_logos` | boolean | `true` | Caches remote `http(s)` portal and service logos into `{site_dir}/_cache/logos/` and revalidates them on startup and each poll via `ETag`/`Last-Modified`. Nginx serves `/_cache/`, `/assets/`, and `/favicon.svg` with `Cache-Control: no-cache` so browsers cache locally and hot-reload when origin content changes. |
 | `logo_mark` | string | First char of `prefix`/`name` | Fallback 1-2 character monogram when `logo_url` is unset. |
 | `theme_color` | hex color | `"#315fce"` | Primary accent color (`#RGB` or `#RRGGBB`). |
 | `background_color` | hex color | `"#f5f3ed"` | Light mode canvas background color (`#RGB` or `#RRGGBB`). |
@@ -82,7 +83,7 @@ Each entry under `services:` creates a launcher tile linking directly to its tar
 | `name` | string | Unique identifier for the service (falls back to `label`). |
 | `label` | string | Display name shown on the tile (falls back to `name`). |
 | `url` | string | Required target URL (`http://`, `https://`, or a path starting with `/` resolved against `site_url` as `{site_url}{url}`). |
-| `logo` | string | Optional full `http(s)` URL (e.g. `https://domain.com/icon.svg`, `https://domain.com/favicon.ico`, or any image asset URL), path **relative to `site_dir`** (e.g. `/assets/grafana.svg` or `assets/grafana.svg`), or **absolute local filesystem path** outside `site_dir` (e.g. `/etc/logos/grafana.svg`; copied into `{site_dir}/assets/` on startup). Scaled proportionally inside a `42 × 42 px` box (`object-fit: contain`); falls back to service initials if omitted or if loading fails. |
+| `logo` | string | Optional full `http(s)` URL (e.g. `https://domain.com/icon.svg`, `https://domain.com/favicon.ico`; cached locally under `{site_dir}/_cache/logos/` when `portal.cache_remote_logos` is enabled and revalidated via `ETag`/`Last-Modified`), path **relative to `site_dir`** (e.g. `/assets/grafana.svg` or `assets/grafana.svg`), or **absolute local filesystem path** outside `site_dir` (e.g. `/etc/logos/grafana.svg`; copied into `{site_dir}/assets/` on startup). Scaled proportionally inside a `42 × 42 px` box (`object-fit: contain`); falls back to service initials if omitted or if loading fails. |
 | `description` | string | Optional short description shown on the tile. |
 | `category` | string | Optional group heading (when any service sets `category`, tiles are grouped under category headings) and searchable keyword. |
 
