@@ -1034,6 +1034,17 @@ class NginxConfigTests(unittest.TestCase):
         sys_block = config.split("location /_sys {", 1)[1].split("}", 1)[0]
         self.assertIn("return 404;", sys_block)
 
+    def test_nginx_exposes_healthz_enables_gzip_and_caps_workers(self):
+        config = self._read_config()
+        self.assertNotIn("worker_processes auto;", config)
+        self.assertIn("worker_processes 2;", config)
+        self.assertIn("gzip on;", config)
+        self.assertIn("location = /_sys/healthz {", config)
+        health_block = config.split("location = /_sys/healthz {", 1)[1].split("}", 1)[0]
+        self.assertIn("access_log off;", health_block)
+        self.assertIn('return 200 "ok\\n";', health_block)
+        self.assertIn('add_header Cache-Control "no-store" always;', health_block)
+
 
 class _FakeHTTPResponse:
     def __init__(self, body: bytes, headers: dict[str, str] | None = None):
@@ -1404,6 +1415,225 @@ class SystemInfoTests(unittest.TestCase):
                 runner.write_system_info({"sys_info_enabled": False}, site_dir)
             )
             self.assertFalse(info_path.exists())
+
+
+class ConfigHotReloadTests(unittest.TestCase):
+    def setUp(self):
+        runner.last_built.clear()
+        runner._sweep_pending.clear()
+        runner.stop_event.clear()
+
+    def tearDown(self):
+        runner.last_built.clear()
+        runner._sweep_pending.clear()
+
+    def _write_yaml(self, path: Path, text: str) -> None:
+        tmp = path.with_suffix(".yaml.tmp")
+        tmp.write_text(text, encoding="utf-8")
+        os.replace(tmp, path)
+
+    def test_hot_reloads_portal_sysinfo_and_selectively_invalidates_repos(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repos"
+            site_dir = root / "sites"
+            repo_dir.mkdir()
+            site_dir.mkdir()
+            for name in ("alpha", "beta"):
+                (site_dir / name).mkdir()
+                (site_dir / name / "index.html").write_text("ok", encoding="utf-8")
+
+            cfg_path = root / "wiki.yaml"
+            self._write_yaml(
+                cfg_path,
+                f"""
+site_url: "https://portal.example.test"
+site_dir: "{site_dir}"
+repo_dir: "{repo_dir}"
+poll_interval_seconds: 60
+sys_info_enabled: true
+portal:
+  name: "Portal V1"
+repositories:
+  - name: "alpha"
+    git: "https://example.test/org/alpha.git"
+    revision: "main"
+    docs: "docs"
+  - name: "beta"
+    git: "https://example.test/org/beta.git"
+    revision: "main"
+    docs: "docs"
+""",
+            )
+            fp = runner._config_fingerprint(cfg_path)
+            current, digest = runner.load_runtime_config(cfg_path)
+            started_at = runner.datetime.now(runner.timezone.utc)
+            sys_info = runner.write_system_info(
+                current["settings"], site_dir, started_at=started_at, started_monotonic=0.0
+            )
+            runner.last_built["alpha"] = "sha-alpha"
+            runner.last_built["beta"] = "sha-beta"
+
+            # Edit config: update portal name, disable /_sys/info, change beta revision, add gamma
+            self._write_yaml(
+                cfg_path,
+                f"""
+site_url: "https://portal.example.test"
+site_dir: "{site_dir}"
+repo_dir: "{repo_dir}"
+poll_interval_seconds: 15
+sys_info_enabled: false
+portal:
+  name: "Portal V2"
+  cache_remote_logos: false
+repositories:
+  - name: "alpha"
+    git: "https://example.test/org/alpha.git"
+    revision: "main"
+    docs: "docs"
+  - name: "beta"
+    git: "https://example.test/org/beta.git"
+    revision: "v2"
+    docs: "docs"
+  - name: "gamma"
+    git: "https://example.test/org/gamma.git"
+    revision: "main"
+    docs: "docs"
+""",
+            )
+            updated, fp2, digest2, sys_info2, trigger = runner.maybe_reload_config(
+                cfg_path,
+                current,
+                fp,
+                digest,
+                started_at=started_at,
+                started_monotonic=0.0,
+                sys_info_base=sys_info,
+            )
+
+            self.assertTrue(trigger)
+            self.assertNotEqual(fp, fp2)
+            self.assertNotEqual(digest, digest2)
+            self.assertEqual(updated["poll_interval"], 15)
+            self.assertIsNone(sys_info2)
+            self.assertFalse((site_dir / "_sys" / "info").exists())
+
+            portal_data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            self.assertEqual(portal_data["portal"]["name"], "Portal V2")
+
+            # Unchanged alpha keeps last_built; changed beta invalidated; beta & gamma queued
+            self.assertEqual(runner.last_built.get("alpha"), "sha-alpha")
+            self.assertNotIn("beta", runner.last_built)
+            self.assertIn("beta", runner._sweep_pending)
+            self.assertIn("gamma", runner._sweep_pending)
+            self.assertNotIn("alpha", runner._sweep_pending)
+
+    def test_invalid_config_reload_is_ignored_and_preserves_running_config(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repos"
+            site_dir = root / "sites"
+            repo_dir.mkdir()
+            site_dir.mkdir()
+            cfg_path = root / "wiki.yaml"
+            self._write_yaml(
+                cfg_path,
+                f"""
+site_url: "https://portal.example.test"
+site_dir: "{site_dir}"
+repo_dir: "{repo_dir}"
+portal:
+  name: "Good Portal"
+repositories: []
+""",
+            )
+            fp = runner._config_fingerprint(cfg_path)
+            current, digest = runner.load_runtime_config(cfg_path)
+            started_at = runner.datetime.now(runner.timezone.utc)
+
+            # Corrupt YAML
+            self._write_yaml(cfg_path, "site_url: [broken yaml\n")
+            kept, fp_bad, digest_bad, _, trigger = runner.maybe_reload_config(
+                cfg_path,
+                current,
+                fp,
+                digest,
+                started_at=started_at,
+                started_monotonic=0.0,
+                sys_info_base=None,
+            )
+            self.assertFalse(trigger)
+            self.assertIs(kept, current)
+            self.assertEqual(digest_bad, digest)
+            self.assertNotEqual(fp_bad, fp)
+
+            # Invalid boolean poll_interval_seconds
+            self._write_yaml(
+                cfg_path,
+                f"""
+site_url: "https://portal.example.test"
+site_dir: "{site_dir}"
+repo_dir: "{repo_dir}"
+poll_interval_seconds: true
+repositories: []
+""",
+            )
+            kept2, _, digest_bad2, _, trigger2 = runner.maybe_reload_config(
+                cfg_path,
+                kept,
+                fp_bad,
+                digest_bad,
+                started_at=started_at,
+                started_monotonic=0.0,
+                sys_info_base=None,
+            )
+            self.assertFalse(trigger2)
+            self.assertIs(kept2, current)
+            self.assertEqual(digest_bad2, digest)
+
+    def test_hot_reload_detects_symlink_swap_and_keeps_immutable_dirs(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            repo_dir = root / "repos"
+            site_dir = root / "sites"
+            repo_dir.mkdir()
+            site_dir.mkdir()
+
+            v1 = root / "v1.yaml"
+            v2 = root / "v2.yaml"
+            v1.write_text(
+                f'site_url: "https://a.test"\nsite_dir: "{site_dir}"\nrepo_dir: "{repo_dir}"\nportal:\n  name: "V1"\n  cache_remote_logos: false\n',
+                encoding="utf-8",
+            )
+            v2.write_text(
+                f'site_url: "https://a.test"\nsite_dir: "{root / "other-sites"}"\nrepo_dir: "{root / "other-repos"}"\nportal:\n  name: "V2"\n  cache_remote_logos: false\n',
+                encoding="utf-8",
+            )
+
+            link = root / "wiki.yaml"
+            link.symlink_to(v1)
+            fp = runner._config_fingerprint(link)
+            current, digest = runner.load_runtime_config(link)
+            started_at = runner.datetime.now(runner.timezone.utc)
+
+            # Simulate Kubernetes ConfigMap atomic symlink swap
+            tmp_link = root / "wiki.yaml.new"
+            tmp_link.symlink_to(v2)
+            os.replace(tmp_link, link)
+
+            updated, _, _, _, _ = runner.maybe_reload_config(
+                link,
+                current,
+                fp,
+                digest,
+                started_at=started_at,
+                started_monotonic=0.0,
+                sys_info_base=None,
+            )
+            self.assertEqual(updated["site_dir"], site_dir)
+            self.assertEqual(updated["repo_dir"], repo_dir)
+            portal_data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            self.assertEqual(portal_data["portal"]["name"], "V2")
 
 
 if __name__ == "__main__":

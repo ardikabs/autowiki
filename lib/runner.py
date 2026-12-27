@@ -35,6 +35,7 @@ __commit__ = os.environ.get("AUTOWIKI_COMMIT", "")
 __build_time__ = os.environ.get("AUTOWIKI_BUILD_TIME", "unknown")
 DEFAULT_POLL_INTERVAL_SECONDS = 60
 SYS_INFO_REFRESH_INTERVAL_SECONDS = 10
+CONFIG_RELOAD_CHECK_INTERVAL_SECONDS = 5
 
 logging.basicConfig(
     level=logging.INFO,
@@ -102,6 +103,8 @@ _GENERIC_LOGO_CONTENT_TYPES = frozenset({
 _portal_config_lock = threading.Lock()
 _logo_sync_lock = threading.Lock()
 _logo_sync_thread: threading.Thread | None = None
+_logo_sync_pending: tuple[int, dict, Path] | None = None
+_config_generation = 0
 
 DEFAULT_PORTAL_CONFIG: dict[str, object] = {
     "name": "autowiki",
@@ -1313,19 +1316,32 @@ def sync_remote_logos(
 
 def start_remote_logo_sync(settings: dict, site_dir: Path) -> threading.Thread | None:
     """Launch a single-flight background refresh for remote logos."""
-    global _logo_sync_thread
+    global _logo_sync_thread, _logo_sync_pending
     if not _is_remote_logo_caching_enabled(settings):
         return None
     with _logo_sync_lock:
+        _logo_sync_pending = (_config_generation, settings, site_dir)
         if _logo_sync_thread is not None and _logo_sync_thread.is_alive():
             return _logo_sync_thread
 
         def _worker() -> None:
-            try:
-                if sync_remote_logos(settings, site_dir) and not is_stop_requested():
-                    write_portal_config(settings, site_dir)
-            except Exception:
-                logger.exception("Remote logo sync failed")
+            global _logo_sync_pending
+            while not is_stop_requested():
+                with _logo_sync_lock:
+                    job = _logo_sync_pending
+                    _logo_sync_pending = None
+                if job is None:
+                    return
+                generation, current_settings, current_site_dir = job
+                try:
+                    changed = sync_remote_logos(current_settings, current_site_dir)
+                    if changed and not is_stop_requested():
+                        with _logo_sync_lock:
+                            still_current = generation == _config_generation
+                        if still_current:
+                            write_portal_config(current_settings, current_site_dir)
+                except Exception:
+                    logger.exception("Remote logo sync failed")
 
         thread = threading.Thread(target=_worker, name="remote-logo-sync", daemon=True)
         _logo_sync_thread = thread
@@ -2038,46 +2054,253 @@ def stop_nginx_and_workers(
     stop_nginx(nginx_proc)
 
 
+def _config_fingerprint(config_path: Path) -> tuple[int, int, int, str] | None:
+    """Return stat + resolved path tuple to detect file edits and ConfigMap symlink swaps."""
+    try:
+        resolved = config_path.resolve()
+        st = resolved.stat()
+    except OSError:
+        return None
+    return (st.st_mtime_ns, st.st_size, st.st_ino, str(resolved))
+
+
+def load_runtime_config(config_path: Path) -> tuple[dict[str, object], str]:
+    """Read, parse, and validate wiki.yaml into normalized runtime config and sha256."""
+    raw = config_path.read_bytes()
+    digest = hashlib.sha256(raw).hexdigest()
+    settings = yaml.safe_load(raw.decode("utf-8"))
+    if not isinstance(settings, dict):
+        raise ValueError("Configuration root must be a YAML mapping")
+
+    raw_repo_dir = settings.get("repo_dir")
+    raw_site_dir = settings.get("site_dir")
+    raw_site_url = settings.get("site_url")
+    if not isinstance(raw_repo_dir, str) or not raw_repo_dir.strip():
+        raise ValueError("repo_dir must be a non-empty path string")
+    if not isinstance(raw_site_dir, str) or not raw_site_dir.strip():
+        raise ValueError("site_dir must be a non-empty path string")
+    if not isinstance(raw_site_url, str) or not raw_site_url.strip():
+        raise ValueError("site_url must be a non-empty string")
+
+    repo_dir = Path(raw_repo_dir)
+    site_dir = Path(raw_site_dir)
+    base_url = raw_site_url.strip().rstrip("/")
+
+    poll_interval = settings.get("poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS)
+    build_timeout = settings.get("build_timeout_seconds", DEFAULT_BUILD_TIMEOUT_SECONDS)
+    max_concurrent_builds = settings.get(
+        "max_concurrent_builds", DEFAULT_MAX_CONCURRENT_BUILDS
+    )
+    if (
+        isinstance(poll_interval, bool)
+        or not isinstance(poll_interval, (int, float))
+        or poll_interval <= 0
+    ):
+        raise ValueError("poll_interval_seconds must be greater than zero")
+    if (
+        isinstance(build_timeout, bool)
+        or not isinstance(build_timeout, (int, float))
+        or build_timeout <= 0
+    ):
+        raise ValueError("build_timeout_seconds must be greater than zero")
+    if (
+        isinstance(max_concurrent_builds, bool)
+        or not isinstance(max_concurrent_builds, int)
+        or max_concurrent_builds <= 0
+    ):
+        raise ValueError("max_concurrent_builds must be greater than zero")
+
+    raw_lock_dir = settings.get("lock_dir")
+    if raw_lock_dir is None:
+        lock_dir = repo_dir / ".autowiki-locks"
+    elif isinstance(raw_lock_dir, str) and raw_lock_dir.strip():
+        lock_dir = Path(raw_lock_dir)
+    else:
+        raise ValueError("lock_dir must be a non-empty path string")
+
+    raw_repos = settings.get("repositories", [])
+    if raw_repos is None:
+        raw_repos = []
+    if not isinstance(raw_repos, list):
+        raise ValueError("repositories must be a list")
+
+    repositories = deduplicate_repositories(raw_repos)
+    repositories = deduplicate_repository_sources(repositories)
+    assert_no_nested_repository_names([repo["name"] for repo in repositories])
+
+    return (
+        {
+            "settings": settings,
+            "repo_dir": repo_dir,
+            "site_dir": site_dir,
+            "base_url": base_url,
+            "poll_interval": poll_interval,
+            "build_timeout": build_timeout,
+            "max_concurrent_builds": max_concurrent_builds,
+            "lock_dir": lock_dir,
+            "repositories": repositories,
+            "total_repositories": len(raw_repos),
+        },
+        digest,
+    )
+
+
+def _repo_build_signature(repo: dict) -> tuple[str, str, str, str]:
+    return (
+        str(repo.get("git", "")),
+        str(repo.get("revision", "")),
+        str(repo.get("docs", "")),
+        resolve_build_mode(repo),
+    )
+
+
+def apply_reloaded_config(
+    current: dict[str, object],
+    updated: dict[str, object],
+    *,
+    started_at: datetime,
+    started_monotonic: float,
+    sys_info_base: dict[str, object] | None,
+) -> tuple[dict[str, object], dict[str, object] | None, bool]:
+    """Apply a validated config reload without restarting nginx or losing state."""
+    global _config_generation
+
+    effective = dict(updated)
+    site_dir: Path = current["site_dir"]  # type: ignore[assignment]
+    repo_dir: Path = current["repo_dir"]  # type: ignore[assignment]
+    if effective["site_dir"] != site_dir:
+        logger.warning(
+            "Ignoring site_dir change (%s -> %s) during config reload; restart required",
+            site_dir,
+            effective["site_dir"],
+        )
+        effective["site_dir"] = site_dir
+    if effective["repo_dir"] != repo_dir:
+        logger.warning(
+            "Ignoring repo_dir change (%s -> %s) during config reload; restart required",
+            repo_dir,
+            effective["repo_dir"],
+        )
+        effective["repo_dir"] = repo_dir
+        updated_settings: dict = effective["settings"]  # type: ignore[assignment]
+        if updated_settings.get("lock_dir") is None:
+            effective["lock_dir"] = repo_dir / ".autowiki-locks"
+
+    old_repos: list[dict] = current["repositories"]  # type: ignore[assignment]
+    new_repos: list[dict] = effective["repositories"]  # type: ignore[assignment]
+    old_by_name = {repo["name"]: repo for repo in old_repos}
+    new_by_name = {repo["name"]: repo for repo in new_repos}
+
+    trigger_build = False
+    priority_repos: list[str] = []
+    if effective["base_url"] != current["base_url"]:
+        last_built.clear()
+        trigger_build = bool(new_repos)
+        priority_repos = [repo["name"] for repo in new_repos]
+    else:
+        for removed_name in set(old_by_name) - set(new_by_name):
+            last_built.pop(removed_name, None)
+        _sweep_pending[:] = [name for name in _sweep_pending if name in new_by_name]
+        for name, repo in new_by_name.items():
+            old_repo = old_by_name.get(name)
+            if old_repo is None:
+                trigger_build = True
+                priority_repos.append(name)
+            elif _repo_build_signature(old_repo) != _repo_build_signature(repo):
+                last_built.pop(name, None)
+                trigger_build = True
+                priority_repos.append(name)
+
+    if priority_repos:
+        existing = set(_sweep_pending)
+        _sweep_pending[:] = [
+            name for name in priority_repos if name not in existing
+        ] + _sweep_pending
+
+    with _logo_sync_lock:
+        _config_generation += 1
+
+    new_settings: dict = effective["settings"]  # type: ignore[assignment]
+    install_portal_assets(new_settings, site_dir)
+    write_portal_config(new_settings, site_dir)
+    write_catalog(new_repos, site_dir)
+    new_sys_info_base = write_system_info(
+        new_settings,
+        site_dir,
+        started_at=started_at,
+        started_monotonic=started_monotonic,
+        base_info=sys_info_base,
+    )
+    start_remote_logo_sync(new_settings, site_dir)
+    return effective, new_sys_info_base, trigger_build
+
+
+def maybe_reload_config(
+    config_path: Path,
+    current: dict[str, object],
+    last_fingerprint: tuple[int, int, int, str] | None,
+    last_digest: str,
+    *,
+    started_at: datetime,
+    started_monotonic: float,
+    sys_info_base: dict[str, object] | None,
+) -> tuple[
+    dict[str, object],
+    tuple[int, int, int, str] | None,
+    str,
+    dict[str, object] | None,
+    bool,
+]:
+    """Check config_path for changes and hot-reload if valid; keep old config on error."""
+    fingerprint = _config_fingerprint(config_path)
+    if fingerprint is None or fingerprint == last_fingerprint:
+        return current, last_fingerprint, last_digest, sys_info_base, False
+
+    try:
+        updated, digest = load_runtime_config(config_path)
+    except Exception as exc:
+        logger.error("Ignoring invalid configuration reload from %s: %s", config_path, exc)
+        return current, fingerprint, last_digest, sys_info_base, False
+
+    if digest == last_digest:
+        return current, fingerprint, last_digest, sys_info_base, False
+
+    effective, new_sys_info_base, trigger_build = apply_reloaded_config(
+        current,
+        updated,
+        started_at=started_at,
+        started_monotonic=started_monotonic,
+        sys_info_base=sys_info_base,
+    )
+    logger.info(
+        "Reloaded configuration from %s (%d unique repositories from %d total)",
+        config_path,
+        len(effective["repositories"]),  # type: ignore[arg-type]
+        effective["total_repositories"],
+    )
+    return effective, fingerprint, digest, new_sys_info_base, trigger_build
+
+
 def main() -> None:
     global last_built
     signal.signal(signal.SIGTERM, handle_shutdown)
     signal.signal(signal.SIGINT, handle_shutdown)
 
-    with CONFIG_PATH.open(encoding="utf-8") as file:
-        settings = yaml.safe_load(file)
+    config_fingerprint = _config_fingerprint(CONFIG_PATH)
+    runtime_config, config_digest = load_runtime_config(CONFIG_PATH)
 
-    repo_dir = Path(settings["repo_dir"])
-    site_dir = Path(settings["site_dir"])
+    repo_dir: Path = runtime_config["repo_dir"]  # type: ignore[assignment]
+    site_dir: Path = runtime_config["site_dir"]  # type: ignore[assignment]
     repo_dir.mkdir(parents=True, exist_ok=True)
     site_dir.mkdir(parents=True, exist_ok=True)
     install_landing_page(site_dir)
 
-    base_url = settings["site_url"].rstrip("/")
-    poll_interval = settings.get(
-        "poll_interval_seconds", DEFAULT_POLL_INTERVAL_SECONDS
-    )
-    build_timeout = settings.get(
-        "build_timeout_seconds", DEFAULT_BUILD_TIMEOUT_SECONDS
-    )
-    max_concurrent_builds = settings.get(
-        "max_concurrent_builds", DEFAULT_MAX_CONCURRENT_BUILDS
-    )
-    lock_dir = Path(settings.get("lock_dir", str(repo_dir / ".autowiki-locks")))
-
-    # Deduplicate repositories - first occurrence wins
-    repositories = deduplicate_repositories(settings.get("repositories", []))
-    repositories = deduplicate_repository_sources(repositories)
-    assert_no_nested_repository_names([repo["name"] for repo in repositories])
-    if not isinstance(poll_interval, (int, float)) or poll_interval <= 0:
-        raise ValueError("poll_interval_seconds must be greater than zero")
-    if not isinstance(build_timeout, (int, float)) or build_timeout <= 0:
-        raise ValueError("build_timeout_seconds must be greater than zero")
-    if not isinstance(max_concurrent_builds, int) or max_concurrent_builds <= 0:
-        raise ValueError("max_concurrent_builds must be greater than zero")
+    settings: dict = runtime_config["settings"]  # type: ignore[assignment]
+    repositories: list[dict] = runtime_config["repositories"]  # type: ignore[assignment]
     logger.info(
         "Loaded %d unique repositories (from %d total)",
         len(repositories),
-        len(settings.get("repositories", []))
+        runtime_config["total_repositories"],
     )
     started_at = datetime.now(timezone.utc)
     started_monotonic = time.monotonic()
@@ -2093,17 +2316,53 @@ def main() -> None:
     )
 
     nginx_proc = start_nginx()
-    logger.info("Wiki runner started; polling every %s seconds", poll_interval)
-    logger.info("Build timeout: %s seconds, Max concurrent: %s",
-                build_timeout, max_concurrent_builds)
+    logger.info(
+        "Wiki runner started; polling every %s seconds",
+        runtime_config["poll_interval"],
+    )
+    logger.info(
+        "Build timeout: %s seconds, Max concurrent: %s",
+        runtime_config["build_timeout"],
+        runtime_config["max_concurrent_builds"],
+    )
 
     running: dict[str, tuple[subprocess.Popen, Path, float, list[TextIO], str]] = {}
     source_locks: dict[str, str] = {}
     next_poll_at = 0.0
     next_sys_info_at = started_monotonic + SYS_INFO_REFRESH_INTERVAL_SECONDS
+    next_config_check_at = started_monotonic + CONFIG_RELOAD_CHECK_INTERVAL_SECONDS
     try:
         while not is_stop_requested():
             now = time.monotonic()
+            if now >= next_config_check_at:
+                (
+                    runtime_config,
+                    config_fingerprint,
+                    config_digest,
+                    sys_info_base,
+                    _reloaded,
+                ) = maybe_reload_config(
+                    CONFIG_PATH,
+                    runtime_config,
+                    config_fingerprint,
+                    config_digest,
+                    started_at=started_at,
+                    started_monotonic=started_monotonic,
+                    sys_info_base=sys_info_base,
+                )
+                next_poll_at = min(
+                    next_poll_at, now + float(runtime_config["poll_interval"])
+                )
+                next_config_check_at = now + CONFIG_RELOAD_CHECK_INTERVAL_SECONDS
+
+            settings = runtime_config["settings"]  # type: ignore[assignment]
+            repositories = runtime_config["repositories"]  # type: ignore[assignment]
+            base_url: str = runtime_config["base_url"]  # type: ignore[assignment]
+            poll_interval: float = runtime_config["poll_interval"]  # type: ignore[assignment]
+            build_timeout: float = runtime_config["build_timeout"]  # type: ignore[assignment]
+            max_concurrent_builds: int = runtime_config["max_concurrent_builds"]  # type: ignore[assignment]
+            lock_dir: Path = runtime_config["lock_dir"]  # type: ignore[assignment]
+
             if sys_info_base is not None and now >= next_sys_info_at:
                 write_system_info(
                     settings,
