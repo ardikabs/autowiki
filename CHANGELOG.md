@@ -1,5 +1,12 @@
 # Changelog
 
+## [0.8.0](https://github.com/ardikabs/autowiki/compare/v0.7.0...v0.8.0) (2026-12-27)
+
+
+### Features
+
+* add config hot-reload, /_sys/healthz endpoint, and CI nginx verification ([#25](https://github.com/ardikabs/autowiki/issues/25)) ([329a011](https://github.com/ardikabs/autowiki/commit/329a01110b4a84dfabdba3a81443d40fe51c0c7b))
+
 ## [0.7.0](https://github.com/ardikabs/autowiki/compare/v0.6.1...v0.7.0) (2026-12-27)
 
 
