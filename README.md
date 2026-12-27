@@ -26,7 +26,8 @@ autowiki turns a YAML config into a portable "X Portal" (for example, **Develope
 2. It deduplicates repository entries (first valid entry wins for repeated names or equivalent Git remotes) and writes `{site_dir}/catalog.json`.
 3. Up to `max_concurrent_builds` isolated worker processes sync their repositories and build changed revisions.
 4. A worker's checkout and remote locks stay held until that worker exits; timed-out workers and their process groups are terminated before locks are released.
-5. Nginx serves the landing page at `/`, runtime metadata at `/portal.json` and `/catalog.json`, system version info at `/_sys/info` (when enabled), and documentation sites at `/{name}/`.
+5. Nginx serves the landing page at `/`, runtime metadata at `/portal.json` and `/catalog.json`, health checks at `/_sys/healthz`, system version info at `/_sys/info` (when enabled), and documentation sites at `/{name}/`.
+6. Changes to `/etc/wiki.yaml` (including Kubernetes ConfigMap symlink swaps) are hot-reloaded automatically every few seconds without restarting Nginx; invalid edits are logged and ignored so the last valid configuration keeps serving. Changing `site_dir` or `repo_dir` still requires a restart.
 
 ## Configuration
 

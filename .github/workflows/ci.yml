@@ -22,7 +22,7 @@ jobs:
       - run: python -m unittest discover -s tests -v
 
   docker:
-    name: docker build (no push)
+    name: docker build & nginx verify
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -30,4 +30,11 @@ jobs:
       - uses: docker/build-push-action@v6
         with:
           context: .
-          push: false
+          load: true
+          tags: autowiki:ci
+      - name: Validate nginx config and HTTP routes
+        run: |
+          docker run --rm --entrypoint nginx autowiki:ci -t
+          docker run --rm --entrypoint /opt/venv/bin/python \
+            -v "${{ github.workspace }}/tests/verify_nginx.py:/tmp/verify_nginx.py:ro" \
+            autowiki:ci /tmp/verify_nginx.py
