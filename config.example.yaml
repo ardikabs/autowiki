@@ -23,6 +23,10 @@ max_concurrent_builds: 4
 # Shared directory for inter-process locks (defaults to {repo_dir}/.autowiki-locks).
 # lock_dir: "/run/autowiki-locks"
 
+# Expose build, uptime, runtime, package, and kernel metadata as JSON at /_sys/info (default: true).
+# Set to false on public portals if you want /_sys/info to return 404.
+sys_info_enabled: true
+
 # Optional portal branding and landing page customization.
 # All fields are optional and fall back to autowiki defaults.
 portal:

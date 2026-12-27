@@ -1023,6 +1023,17 @@ class NginxConfigTests(unittest.TestCase):
         self.assertIn("Content-Security-Policy", cache_block)
         self.assertIn("sandbox", cache_block)
 
+    def test_nginx_serves_sys_info_endpoint_and_blocks_other_sys_paths(self):
+        config = self._read_config()
+        self.assertIn("location = /_sys/info {", config)
+        sys_info_block = config.split("location = /_sys/info {", 1)[1].split("}", 1)[0]
+        self.assertIn("default_type application/json;", sys_info_block)
+        self.assertIn('add_header Cache-Control "no-store" always;', sys_info_block)
+        self.assertIn("try_files /_sys/info =404;", sys_info_block)
+        self.assertIn("location /_sys {", config)
+        sys_block = config.split("location /_sys {", 1)[1].split("}", 1)[0]
+        self.assertIn("return 404;", sys_block)
+
 
 class _FakeHTTPResponse:
     def __init__(self, body: bytes, headers: dict[str, str] | None = None):
@@ -1290,6 +1301,109 @@ class RemoteLogoCacheTests(unittest.TestCase):
             after = json.loads((site_dir / "portal.json").read_text())["services"][0]["logo"]
             self.assertTrue(after.startswith("/_cache/logos/"))
             self.assertTrue((site_dir / after.lstrip("/")).is_file())
+
+
+class SystemInfoTests(unittest.TestCase):
+    def test_build_system_info_reports_build_uptime_runtime_packages_and_kernel(self):
+        fake_procs = {
+            ("nginx", "-v"): subprocess.CompletedProcess(
+                ["nginx", "-v"], 0, stdout="", stderr="nginx version: nginx/1.27.4\n"
+            ),
+            ("git", "--version"): subprocess.CompletedProcess(
+                ["git", "--version"], 0, stdout="git version 2.48.1\n", stderr=""
+            ),
+        }
+
+        def fake_run(cmd, **_kwargs):
+            return fake_procs[tuple(cmd)]
+
+        with (
+            patch.object(runner, "__version__", "v0.7.0"),
+            patch.object(runner, "__commit__", "752894a"),
+            patch.object(runner, "__build_time__", "2026-12-27T10:00:00Z"),
+            patch.object(runner.subprocess, "run", side_effect=fake_run),
+            patch.object(runner, "_detect_os_distro", return_value="Wolfi"),
+        ):
+            info = runner.build_system_info(
+                started_monotonic=100.0,
+                now_monotonic=3830.0,
+            )
+
+        self.assertEqual(
+            info["autowiki"],
+            {
+                "version": "v0.7.0",
+                "commit": "752894a",
+                "build_time": "2026-12-27T10:00:00Z",
+            },
+        )
+        self.assertTrue(str(info["process"]["started_at"]).endswith("Z"))
+        self.assertEqual(info["process"]["uptime_seconds"], 3730)
+        self.assertEqual(info["process"]["uptime"], "1h 2m 10s")
+        self.assertEqual(info["runtime"]["nginx"], "1.27.4")
+        self.assertEqual(info["runtime"]["git"], "2.48.1")
+        self.assertTrue(info["runtime"]["python"])
+        self.assertTrue(info["runtime"]["python_implementation"])
+        self.assertNotEqual(info["packages"]["mkdocs"], "unknown")
+        self.assertNotEqual(info["packages"]["pyyaml"], "unknown")
+        self.assertEqual(info["system"]["distro"], "Wolfi")
+        self.assertTrue(info["system"]["kernel"])
+        self.assertTrue(info["system"]["arch"])
+
+    def test_format_uptime(self):
+        self.assertEqual(runner._format_uptime(0), "0s")
+        self.assertEqual(runner._format_uptime(45), "45s")
+        self.assertEqual(runner._format_uptime(60), "1m")
+        self.assertEqual(runner._format_uptime(3661), "1h 1m 1s")
+        self.assertEqual(runner._format_uptime(90061), "1d 1h 1m 1s")
+
+    def test_detect_os_distro_parses_os_release(self):
+        with tempfile.TemporaryDirectory() as td:
+            os_release = Path(td) / "os-release"
+            os_release.write_text(
+                'ID=wolfi\nNAME="Wolfi"\nPRETTY_NAME="Wolfi"\n',
+                encoding="utf-8",
+            )
+            self.assertEqual(runner._detect_os_distro(os_release), "Wolfi")
+
+    def test_write_system_info_refreshes_uptime_without_reprobing_and_removes_when_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            info_path = site_dir / "_sys" / "info"
+
+            base = runner.write_system_info(
+                {}, site_dir, started_monotonic=10.0, now_monotonic=10.0
+            )
+            self.assertIsNotNone(base)
+            self.assertTrue(info_path.is_file())
+            payload1 = json.loads(info_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload1["process"]["uptime_seconds"], 0)
+            self.assertEqual(payload1["process"]["uptime"], "0s")
+
+            # Refresh with base_info must not re-invoke subprocess probes
+            with patch.object(
+                runner.subprocess,
+                "run",
+                side_effect=AssertionError("subprocess should not be called on uptime refresh"),
+            ):
+                runner.write_system_info(
+                    {},
+                    site_dir,
+                    started_monotonic=10.0,
+                    now_monotonic=135.0,
+                    base_info=base,
+                )
+            payload2 = json.loads(info_path.read_text(encoding="utf-8"))
+            self.assertEqual(payload2["process"]["uptime_seconds"], 125)
+            self.assertEqual(payload2["process"]["uptime"], "2m 5s")
+            self.assertEqual(payload2["autowiki"], payload1["autowiki"])
+            self.assertEqual(payload2["runtime"], payload1["runtime"])
+
+            # Disabling removes any previously written file so nginx returns 404
+            self.assertIsNone(
+                runner.write_system_info({"sys_info_enabled": False}, site_dir)
+            )
+            self.assertFalse(info_path.exists())
 
 
 if __name__ == "__main__":

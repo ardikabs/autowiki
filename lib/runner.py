@@ -1,9 +1,12 @@
+from datetime import datetime, timezone
 import fcntl
 import hashlib
 import importlib
+import importlib.metadata
 import json
 import logging
 import os
+import platform
 import re
 import shutil
 import signal
@@ -28,7 +31,10 @@ NAV_SCRIPT_TEMPLATE = Path(__file__).resolve().parent.parent / "site" / "autowik
 NOT_FOUND_PAGE_TEMPLATE = Path(__file__).resolve().parent.parent / "site" / "404.html"
 FAVICON_TEMPLATE = Path(__file__).resolve().parent.parent / "site" / "favicon.svg"
 __version__ = os.environ.get("AUTOWIKI_VERSION", "dev")
+__commit__ = os.environ.get("AUTOWIKI_COMMIT", "")
+__build_time__ = os.environ.get("AUTOWIKI_BUILD_TIME", "unknown")
 DEFAULT_POLL_INTERVAL_SECONDS = 60
+SYS_INFO_REFRESH_INTERVAL_SECONDS = 10
 
 logging.basicConfig(
     level=logging.INFO,
@@ -70,6 +76,7 @@ ASSET_ALLOWED_SUFFIXES = frozenset({
 
 LOGO_CACHE_REL_DIR = Path("_cache") / "logos"
 LOGO_CACHE_URL_PREFIX = "/_cache/logos"
+SYS_INFO_REL_PATH = Path("_sys") / "info"
 MAX_REMOTE_LOGO_BYTES = 2 * 1024 * 1024  # 2 MiB
 REMOTE_LOGO_TIMEOUT_SECONDS = 10
 _CACHED_LOGO_FILENAME = re.compile(r"^[0-9a-f]{16}\.[a-z0-9]+$")
@@ -1717,6 +1724,190 @@ def write_catalog(repositories: list[dict], site_dir: Path) -> None:
     os.replace(temp_path, catalog_path)
 
 
+def _is_sys_info_enabled(settings: dict) -> bool:
+    enabled = settings.get("sys_info_enabled")
+    if isinstance(enabled, bool):
+        return enabled
+    return True
+
+
+def _probe_command_version(command: list[str], pattern: str) -> str:
+    """Run a version command and extract a version token, or 'unknown' on failure."""
+    try:
+        proc = subprocess.run(
+            command,
+            capture_output=True,
+            text=True,
+            timeout=5,
+            check=False,
+        )
+    except (OSError, subprocess.SubprocessError):
+        return "unknown"
+    output = f"{proc.stdout}\n{proc.stderr}"
+    match = re.search(pattern, output)
+    return match.group(1) if match else "unknown"
+
+
+def _package_version(distribution: str) -> str:
+    try:
+        return importlib.metadata.version(distribution)
+    except importlib.metadata.PackageNotFoundError:
+        return "unknown"
+
+
+def _detect_os_distro(os_release_path: Path = Path("/etc/os-release")) -> str:
+    """Return a concise OS distribution label without exposing host identifiers."""
+    try:
+        if os_release_path.is_file():
+            fields: dict[str, str] = {}
+            for line in os_release_path.read_text(encoding="utf-8").splitlines():
+                stripped = line.strip()
+                if not stripped or stripped.startswith("#") or "=" not in stripped:
+                    continue
+                key, value = stripped.split("=", 1)
+                fields[key.strip()] = value.strip().strip('"').strip("'")
+            if fields.get("PRETTY_NAME"):
+                return fields["PRETTY_NAME"]
+            if fields.get("NAME"):
+                version = fields.get("VERSION_ID", "")
+                return f"{fields['NAME']} {version}".strip()
+    except OSError:
+        pass
+    if platform.system() == "Darwin":
+        mac_ver = platform.mac_ver()[0]
+        if mac_ver:
+            return f"macOS {mac_ver}"
+    return platform.system() or "unknown"
+
+
+def _resolve_commit() -> str:
+    commit = __commit__.strip()
+    if commit and commit.lower() != "unknown":
+        return commit
+    repo_root = Path(__file__).resolve().parent.parent
+    if (repo_root / ".git").exists():
+        detected = _probe_command_version(
+            ["git", "-C", str(repo_root), "rev-parse", "--short", "HEAD"],
+            r"([0-9a-fA-F]{7,40})",
+        )
+        if detected != "unknown":
+            return detected
+    return "unknown"
+
+
+def _format_uptime(seconds: float) -> str:
+    total = max(0, int(seconds))
+    days, rem = divmod(total, 86400)
+    hours, rem = divmod(rem, 3600)
+    minutes, secs = divmod(rem, 60)
+    parts: list[str] = []
+    if days:
+        parts.append(f"{days}d")
+    if hours:
+        parts.append(f"{hours}h")
+    if minutes:
+        parts.append(f"{minutes}m")
+    if secs or not parts:
+        parts.append(f"{secs}s")
+    return " ".join(parts)
+
+
+def build_system_info(
+    *,
+    started_at: datetime | None = None,
+    started_monotonic: float | None = None,
+    now_monotonic: float | None = None,
+    base_info: dict[str, object] | None = None,
+) -> dict[str, object]:
+    """Collect build, uptime, runtime, package, and kernel metadata for /_sys/info."""
+    start_dt = started_at or datetime.now(timezone.utc)
+    if started_monotonic is not None:
+        current = time.monotonic() if now_monotonic is None else now_monotonic
+        uptime_seconds = max(0, int(current - started_monotonic))
+    else:
+        uptime_seconds = 0
+
+    process_info = {
+        "started_at": start_dt.astimezone(timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ"),
+        "uptime_seconds": uptime_seconds,
+        "uptime": _format_uptime(uptime_seconds),
+    }
+
+    if base_info is not None:
+        return {**base_info, "process": process_info}
+
+    build_time = __build_time__.strip() or "unknown"
+    return {
+        "autowiki": {
+            "version": __version__,
+            "commit": _resolve_commit(),
+            "build_time": build_time,
+        },
+        "process": process_info,
+        "runtime": {
+            "nginx": _probe_command_version(["nginx", "-v"], r"nginx/([^\s]+)"),
+            "python": platform.python_version(),
+            "python_implementation": platform.python_implementation(),
+            "git": _probe_command_version(["git", "--version"], r"git version\s+([^\s]+)"),
+        },
+        "packages": {
+            "mkdocs": _package_version("mkdocs"),
+            "pyyaml": _package_version("PyYAML"),
+        },
+        "system": {
+            "os": platform.system() or "unknown",
+            "distro": _detect_os_distro(),
+            "kernel": platform.release() or "unknown",
+            "arch": platform.machine() or "unknown",
+        },
+    }
+
+
+def write_system_info(
+    settings: dict,
+    site_dir: Path,
+    *,
+    started_at: datetime | None = None,
+    started_monotonic: float | None = None,
+    now_monotonic: float | None = None,
+    base_info: dict[str, object] | None = None,
+) -> dict[str, object] | None:
+    """Write {site_dir}/_sys/info when enabled, or remove any stale file when disabled."""
+    info_path = site_dir / SYS_INFO_REL_PATH
+    if not _is_sys_info_enabled(settings):
+        info_path.unlink(missing_ok=True)
+        return None
+
+    sys_dir = info_path.parent
+    sys_dir.mkdir(parents=True, exist_ok=True)
+    try:
+        sys_dir.chmod(0o755)
+    except OSError:
+        pass
+
+    info = build_system_info(
+        started_at=started_at,
+        started_monotonic=started_monotonic,
+        now_monotonic=now_monotonic,
+        base_info=base_info,
+    )
+    payload = json.dumps(info, indent=2) + "\n"
+    fd, tmp_name = tempfile.mkstemp(prefix=".tmp-info-", dir=str(sys_dir))
+    tmp_path = Path(tmp_name)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as handle:
+            handle.write(payload)
+        try:
+            tmp_path.chmod(0o644)
+        except OSError:
+            pass
+        os.replace(tmp_path, info_path)
+    except Exception:
+        tmp_path.unlink(missing_ok=True)
+        raise
+    return info
+
+
 def run_poll_cycle(
     repositories: list[dict],
     repo_dir: Path,
@@ -1888,9 +2079,18 @@ def main() -> None:
         len(repositories),
         len(settings.get("repositories", []))
     )
+    started_at = datetime.now(timezone.utc)
+    started_monotonic = time.monotonic()
+
     install_portal_assets(settings, site_dir)
     write_portal_config(settings, site_dir)
     write_catalog(repositories, site_dir)
+    sys_info_base = write_system_info(
+        settings,
+        site_dir,
+        started_at=started_at,
+        started_monotonic=started_monotonic,
+    )
 
     nginx_proc = start_nginx()
     logger.info("Wiki runner started; polling every %s seconds", poll_interval)
@@ -1900,9 +2100,20 @@ def main() -> None:
     running: dict[str, tuple[subprocess.Popen, Path, float, list[TextIO], str]] = {}
     source_locks: dict[str, str] = {}
     next_poll_at = 0.0
+    next_sys_info_at = started_monotonic + SYS_INFO_REFRESH_INTERVAL_SECONDS
     try:
         while not is_stop_requested():
             now = time.monotonic()
+            if sys_info_base is not None and now >= next_sys_info_at:
+                write_system_info(
+                    settings,
+                    site_dir,
+                    started_at=started_at,
+                    started_monotonic=started_monotonic,
+                    now_monotonic=now,
+                    base_info=sys_info_base,
+                )
+                next_sys_info_at = now + SYS_INFO_REFRESH_INTERVAL_SECONDS
             start_new_builds = now >= next_poll_at
             if start_new_builds:
                 start_remote_logo_sync(settings, site_dir)

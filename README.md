@@ -26,7 +26,7 @@ autowiki turns a YAML config into a portable "X Portal" (for example, **Develope
 2. It deduplicates repository entries (first valid entry wins for repeated names or equivalent Git remotes) and writes `{site_dir}/catalog.json`.
 3. Up to `max_concurrent_builds` isolated worker processes sync their repositories and build changed revisions.
 4. A worker's checkout and remote locks stay held until that worker exits; timed-out workers and their process groups are terminated before locks are released.
-5. Nginx serves the landing page at `/`, runtime metadata at `/portal.json` and `/catalog.json`, and documentation sites at `/{name}/`.
+5. Nginx serves the landing page at `/`, runtime metadata at `/portal.json` and `/catalog.json`, system version info at `/_sys/info` (when enabled), and documentation sites at `/{name}/`.
 
 ## Configuration
 
@@ -41,6 +41,7 @@ Mount a YAML file at `/etc/wiki.yaml`:
 | `build_timeout_seconds` | number | `600` | Maximum lifetime of a repository sync/build worker. |
 | `max_concurrent_builds` | integer | `4` | Maximum number of repository workers running at once. |
 | `lock_dir` | path | `{repo_dir}/.autowiki-locks` | Directory for shared checkout/remote and pip-install locks. |
+| `sys_info_enabled` | boolean | `true` | Exposes build (`version`, `commit`, `build_time`), process (`started_at`, `uptime`, `uptime_seconds`), runtime (`nginx`, `python`, `git`), package (`mkdocs`, `pyyaml`), and system (`os`, `distro`, `kernel`, `arch`) metadata as JSON at `/_sys/info`. Set to `false` to return `404`. |
 | `portal` | mapping | autowiki defaults | Optional branding, theme colors, logo, and landing-page copy. |
 | `services` | list | `[]` | Optional list of services/apps to display in the showcase launcher. |
 | `repositories` | list | `[]` | Repository configurations to publish. |
