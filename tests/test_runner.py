@@ -1,10 +1,15 @@
+import email.message
+import io
 import os
 import json
+import signal
 import subprocess
 import sys
 import tempfile
 import time
 import unittest
+import urllib.error
+import urllib.request
 from pathlib import Path
 from unittest.mock import patch
 
@@ -85,9 +90,12 @@ class ProcessTerminationTests(unittest.TestCase):
     def test_termination_kills_child_processes_too(self):
         with tempfile.TemporaryDirectory() as temp_dir:
             child_pid_path = Path(temp_dir) / "child.pid"
+            child_pid_tmp = Path(temp_dir) / "child.pid.tmp"
             child_code = (
                 "import os, time; "
-                f"open({str(child_pid_path)!r}, 'w').write(str(os.getpid())); "
+                f"tmp = {str(child_pid_tmp)!r}; dst = {str(child_pid_path)!r}; "
+                "f = open(tmp, 'w'); f.write(str(os.getpid())); f.close(); "
+                "os.replace(tmp, dst); "
                 "time.sleep(30)"
             )
             parent_code = (
@@ -103,16 +111,37 @@ class ProcessTerminationTests(unittest.TestCase):
             while not child_pid_path.exists() and time.monotonic() < deadline:
                 time.sleep(0.01)
             self.assertTrue(child_pid_path.exists(), "child did not start")
-            child_pid = int(child_pid_path.read_text())
+            child_pid = int(child_pid_path.read_text().strip())
 
             terminate_process_group(process, grace_seconds=0.2)
 
             self.assertIsNotNone(process.poll())
-            try:
-                os.kill(child_pid, 0)
-            except ProcessLookupError:
-                pass
+            # Signal delivery and reparented-child reaping by PID 1 are async,
+            # so poll briefly until the child disappears (or is zombie/dead).
+            deadline = time.monotonic() + 5
+            while time.monotonic() < deadline:
+                try:
+                    os.kill(child_pid, 0)
+                except ProcessLookupError:
+                    break
+                proc_stat = Path(f"/proc/{child_pid}/stat")
+                try:
+                    if proc_stat.is_file():
+                        state = (
+                            proc_stat.read_text(encoding="utf-8")
+                            .rsplit(")", 1)[1]
+                            .split()[0]
+                        )
+                        if state in ("Z", "X"):
+                            break
+                except (OSError, IndexError):
+                    pass
+                time.sleep(0.01)
             else:
+                try:
+                    os.kill(child_pid, signal.SIGKILL)
+                except ProcessLookupError:
+                    pass
                 self.fail("child process is still running")
 
 
@@ -961,6 +990,306 @@ class GitCommandTests(unittest.TestCase):
                 )
 
             self.assertNotIn("maintenance run", trace.read_text(encoding="utf-8"))
+
+
+class NginxConfigTests(unittest.TestCase):
+    def _read_config(self) -> str:
+        config_path = Path(__file__).resolve().parent.parent / "conf" / "nginx.conf"
+        return config_path.read_text(encoding="utf-8")
+
+    def test_nginx_disables_absolute_redirects(self):
+        # Behind TLS-terminating reverse proxies or load balancers, Nginx's
+        # default absolute redirects leak the container scheme and listen port
+        # (e.g. http://<host>:8080/merlin/ instead of /merlin/).
+        active_lines = [
+            line.split("#", 1)[0].strip()
+            for line in self._read_config().splitlines()
+        ]
+        self.assertIn("absolute_redirect off;", active_lines)
+        self.assertNotIn("absolute_redirect on;", active_lines)
+
+    def test_nginx_caches_assets_and_cached_logos_with_revalidation(self):
+        config = self._read_config()
+        # Standard prefix locations (not ^~) keep dotfiles blocked by location ~ (^|/)\.
+        self.assertNotIn("location ^~ /assets/", config)
+        self.assertNotIn("location ^~ /_cache/", config)
+        for prefix in ("location = /favicon.svg {", "location /assets/ {", "location /_cache/ {"):
+            self.assertIn(prefix, config)
+            block = config.split(prefix, 1)[1].split("}", 1)[0]
+            self.assertIn('add_header Cache-Control "no-cache" always;', block)
+            self.assertIn("try_files $uri =404;", block)
+
+        cache_block = config.split("location /_cache/ {", 1)[1].split("}", 1)[0]
+        self.assertIn("Content-Security-Policy", cache_block)
+        self.assertIn("sandbox", cache_block)
+
+
+class _FakeHTTPResponse:
+    def __init__(self, body: bytes, headers: dict[str, str] | None = None):
+        self._buf = io.BytesIO(body)
+        msg = email.message.Message()
+        for k, v in (headers or {}).items():
+            msg[k] = v
+        self.headers = msg
+
+    def read(self, amt: int = -1) -> bytes:
+        return self._buf.read(amt)
+
+    def __enter__(self):
+        return self
+
+    def __exit__(self, *_args):
+        self._buf.close()
+
+
+class _FakeOpener:
+    def __init__(self, handler):
+        self._handler = handler
+        self.requests: list[urllib.request.Request] = []
+
+    def open(self, request: urllib.request.Request, timeout: float = 10):
+        self.requests.append(request)
+        return self._handler(request, timeout)
+
+
+class RemoteLogoCacheTests(unittest.TestCase):
+    SVG_V1 = b'<svg xmlns="http://www.w3.org/2000/svg"><circle r="10"/></svg>'
+    SVG_V2 = b'<svg xmlns="http://www.w3.org/2000/svg"><rect width="20" height="20"/></svg>'
+    PNG_BYTES = b"\x89PNG\r\n\x1a\n" + b"\x00" * 32
+
+    def test_caches_remote_logos_and_reuses_via_304_not_modified(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            url = "https://cdn.example.test/grafana.svg"
+            settings = {
+                "site_url": "https://portal.example.test",
+                "portal": {"logo_url": url},
+                "services": [
+                    {"name": "grafana", "url": "https://grafana.example.test", "logo": url},
+                ],
+            }
+
+            def first_fetch(_req, _timeout):
+                return _FakeHTTPResponse(
+                    self.SVG_V1,
+                    {
+                        "Content-Type": "image/svg+xml; charset=utf-8",
+                        "ETag": '"v1"',
+                        "Last-Modified": "Wed, 21 Oct 2025 07:28:00 GMT",
+                    },
+                )
+
+            opener1 = _FakeOpener(first_fetch)
+            changed = runner.sync_remote_logos(settings, site_dir, opener=opener1)
+            self.assertTrue(changed)
+            self.assertEqual(len(opener1.requests), 1)
+
+            runner.write_portal_config(settings, site_dir)
+            data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            cached_url = data["services"][0]["logo"]
+            self.assertEqual(data["portal"]["logo_url"], cached_url)
+            self.assertTrue(cached_url.startswith("/_cache/logos/"))
+            self.assertTrue(cached_url.endswith(".svg"))
+
+            cached_file = site_dir / cached_url.lstrip("/")
+            self.assertEqual(cached_file.read_bytes(), self.SVG_V1)
+            mtime_before = cached_file.stat().st_mtime_ns
+
+            # Second run sends If-None-Match / If-Modified-Since and gets 304
+            def revalidate_304(req, _timeout):
+                self.assertEqual(req.get_header("If-none-match"), '"v1"')
+                self.assertEqual(
+                    req.get_header("If-modified-since"),
+                    "Wed, 21 Oct 2025 07:28:00 GMT",
+                )
+                hdrs = email.message.Message()
+                hdrs["ETag"] = '"v1"'
+                raise urllib.error.HTTPError(
+                    req.full_url, 304, "Not Modified", hdrs, io.BytesIO(b"")
+                )
+
+            opener2 = _FakeOpener(revalidate_304)
+            changed_again = runner.sync_remote_logos(settings, site_dir, opener=opener2)
+            self.assertFalse(changed_again)
+            self.assertEqual(cached_file.read_bytes(), self.SVG_V1)
+            self.assertEqual(cached_file.stat().st_mtime_ns, mtime_before)
+
+    def test_hot_reloads_when_origin_updates_same_url_and_preserves_mtime_when_unchanged(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            url = "https://cdn.example.test/icon.svg"
+            settings = {
+                "services": [{"name": "app", "url": "https://app.example.test", "logo": url}]
+            }
+
+            # Initial fetch with generic text/plain (like raw.githubusercontent.com)
+            opener1 = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V1, {"Content-Type": "text/plain"})
+            )
+            self.assertTrue(runner.sync_remote_logos(settings, site_dir, opener=opener1))
+            runner.write_portal_config(settings, site_dir)
+            cached_url = json.loads((site_dir / "portal.json").read_text())["services"][0]["logo"]
+            cached_file = site_dir / cached_url.lstrip("/")
+            mtime_v1 = cached_file.stat().st_mtime_ns
+
+            # Origin returns 200 OK with identical bytes (no ETag support) -> mtime preserved
+            opener_same = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V1, {"Content-Type": "text/plain"})
+            )
+            self.assertFalse(runner.sync_remote_logos(settings, site_dir, opener=opener_same))
+            self.assertEqual(cached_file.stat().st_mtime_ns, mtime_v1)
+
+            # Origin updates content at the same URL -> cached file atomically replaced
+            opener_v2 = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V2, {"Content-Type": "image/svg+xml"})
+            )
+            self.assertFalse(runner.sync_remote_logos(settings, site_dir, opener=opener_v2))
+            self.assertEqual(cached_file.read_bytes(), self.SVG_V2)
+
+            # Origin changes format at the same URL (SVG -> PNG) -> path changes, old file removed
+            opener_png = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.PNG_BYTES, {"Content-Type": "image/png"})
+            )
+            self.assertTrue(runner.sync_remote_logos(settings, site_dir, opener=opener_png))
+            self.assertFalse(cached_file.exists())
+            runner.write_portal_config(settings, site_dir)
+            new_url = json.loads((site_dir / "portal.json").read_text())["services"][0]["logo"]
+            self.assertTrue(new_url.endswith(".png"))
+            self.assertEqual((site_dir / new_url.lstrip("/")).read_bytes(), self.PNG_BYTES)
+
+    def test_keeps_cached_copy_on_error_and_rejects_html_or_oversized_responses(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            url = "https://cdn.example.test/logo.png"
+            html_url = "https://sso.example.test/favicon.ico"
+            big_url = "https://cdn.example.test/huge.png"
+            settings = {
+                "services": [
+                    {"name": "ok", "url": "https://a.test", "logo": url},
+                    {"name": "sso", "url": "https://b.test", "logo": html_url},
+                    {"name": "big", "url": "https://c.test", "logo": big_url},
+                ]
+            }
+
+            def initial_handler(req, _t):
+                if req.full_url == url:
+                    return _FakeHTTPResponse(self.PNG_BYTES, {"Content-Type": "image/png"})
+                if req.full_url == html_url:
+                    return _FakeHTTPResponse(
+                        b"<!DOCTYPE html><html><body>Login</body></html>",
+                        {"Content-Type": "text/html"},
+                    )
+                return _FakeHTTPResponse(
+                    self.PNG_BYTES + b"x" * (runner.MAX_REMOTE_LOGO_BYTES + 10),
+                    {"Content-Type": "image/png"},
+                )
+
+            runner.sync_remote_logos(settings, site_dir, opener=_FakeOpener(initial_handler))
+            runner.write_portal_config(settings, site_dir)
+            services = {
+                s["name"]: s["logo"]
+                for s in json.loads((site_dir / "portal.json").read_text())["services"]
+            }
+            self.assertTrue(services["ok"].startswith("/_cache/logos/"))
+            # Uncacheable responses fall back to the original remote URL
+            self.assertEqual(services["sso"], html_url)
+            self.assertEqual(services["big"], big_url)
+
+            # Subsequent origin outage preserves the previously cached logo
+            def failing_handler(req, _t):
+                raise urllib.error.URLError("connection refused")
+
+            self.assertFalse(
+                runner.sync_remote_logos(settings, site_dir, opener=_FakeOpener(failing_handler))
+            )
+            cached_file = site_dir / services["ok"].lstrip("/")
+            self.assertEqual(cached_file.read_bytes(), self.PNG_BYTES)
+
+    def test_prunes_removed_logos_and_survives_install_portal_assets(self):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            site_dir = root / "site"
+            site_dir.mkdir()
+            assets_src = root / "assets-src"
+            assets_src.mkdir()
+            (assets_src / "brand.svg").write_text("<svg/>", encoding="utf-8")
+
+            url1 = "https://cdn.example.test/one.svg"
+            url2 = "https://cdn.example.test/two.svg"
+            settings = {
+                "portal": {"assets_dir": str(assets_src)},
+                "services": [
+                    {"name": "one", "url": "https://one.test", "logo": url1},
+                    {"name": "two", "url": "https://two.test", "logo": url2},
+                ],
+            }
+            opener = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V1, {"Content-Type": "image/svg+xml"})
+            )
+            runner.sync_remote_logos(settings, site_dir, opener=opener)
+
+            # Re-running install_portal_assets must not wipe cached remote logos
+            runner.install_portal_assets(settings, site_dir)
+            cache_dir = site_dir / "_cache" / "logos"
+            self.assertTrue((cache_dir / f"{runner._remote_logo_key(url1)}.svg").is_file())
+            self.assertTrue((cache_dir / f"{runner._remote_logo_key(url2)}.svg").is_file())
+
+            # Removing service "two" prunes its cached file and metadata
+            settings["services"] = [settings["services"][0]]
+            runner.sync_remote_logos(settings, site_dir, opener=opener)
+            self.assertTrue((cache_dir / f"{runner._remote_logo_key(url1)}.svg").is_file())
+            self.assertFalse((cache_dir / f"{runner._remote_logo_key(url2)}.svg").exists())
+            self.assertFalse((cache_dir / f".{runner._remote_logo_key(url2)}.json").exists())
+
+    def test_cache_remote_logos_can_be_disabled(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            url = "https://cdn.example.test/logo.svg"
+            settings = {
+                "portal": {"cache_remote_logos": False, "logo_url": url},
+                "services": [{"name": "app", "url": "https://app.test", "logo": url}],
+            }
+            opener = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V1, {"Content-Type": "image/svg+xml"})
+            )
+            self.assertFalse(runner.sync_remote_logos(settings, site_dir, opener=opener))
+            self.assertEqual(len(opener.requests), 0)
+
+            runner.write_portal_config(settings, site_dir)
+            data = json.loads((site_dir / "portal.json").read_text(encoding="utf-8"))
+            self.assertEqual(data["portal"]["logo_url"], url)
+            self.assertEqual(data["services"][0]["logo"], url)
+
+    def test_safe_redirect_handler_rejects_non_http_schemes(self):
+        handler = runner._SafeLogoRedirectHandler()
+        req = urllib.request.Request("https://cdn.example.test/logo.svg")
+        with self.assertRaises(urllib.error.URLError):
+            handler.redirect_request(req, None, 302, "Found", {}, "file:///etc/passwd")
+
+    def test_start_remote_logo_sync_updates_portal_json_in_background(self):
+        with tempfile.TemporaryDirectory() as td:
+            site_dir = Path(td)
+            url = "https://cdn.example.test/bg.svg"
+            settings = {
+                "services": [{"name": "bg", "url": "https://bg.test", "logo": url}]
+            }
+            runner.stop_event.clear()
+            runner.write_portal_config(settings, site_dir)
+            before = json.loads((site_dir / "portal.json").read_text())["services"][0]["logo"]
+            self.assertEqual(before, url)
+
+            opener = _FakeOpener(
+                lambda _req, _t: _FakeHTTPResponse(self.SVG_V1, {"Content-Type": "image/svg+xml"})
+            )
+            with patch.object(runner.urllib.request, "build_opener", return_value=opener):
+                thread = runner.start_remote_logo_sync(settings, site_dir)
+                self.assertIsNotNone(thread)
+                thread.join(timeout=5)
+                self.assertFalse(thread.is_alive())
+
+            after = json.loads((site_dir / "portal.json").read_text())["services"][0]["logo"]
+            self.assertTrue(after.startswith("/_cache/logos/"))
+            self.assertTrue((site_dir / after.lstrip("/")).is_file())
 
 
 if __name__ == "__main__":
